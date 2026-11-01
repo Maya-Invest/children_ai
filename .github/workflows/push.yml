@@ -9,10 +9,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   quality-check:
-    uses: ./.github/workflows/_quality-check.yml
+    uses: ./.github/workflows/_quality_check.yml
     with:
       source_ref: ${{ github.sha }}
   unit-test:
-    uses: ./.github/workflows/_unit-test.yml
+    uses: ./.github/workflows/_unit_test.yml
     with:
       source_ref: ${{ github.sha }}

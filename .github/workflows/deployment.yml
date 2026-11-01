@@ -12,7 +12,7 @@ on:
       source_ref:
         description: Source revision (empty uses selected workflow revision)
         type: string
-        default: ''
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -20,16 +20,16 @@ concurrency:
   cancel-in-progress: false
 jobs:
   quality-check:
-    uses: ./.github/workflows/_quality-check.yml
+    uses: ./.github/workflows/_quality_check.yml
     with:
       source_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
   unit-test:
-    uses: ./.github/workflows/_unit-test.yml
+    uses: ./.github/workflows/_unit_test.yml
     with:
       source_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
   integration-test:
     needs: [quality-check, unit-test]
-    uses: ./.github/workflows/_integration-test.yml
+    uses: ./.github/workflows/_integration_test.yml
     with:
       source_ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
   deployment:
