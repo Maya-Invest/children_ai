@@ -1,5 +1,6 @@
 import {
 	AlreadyGeneratedError,
+	GenerationInProgressError,
 	AlreadySubmittedError,
 	ChildNotLinkedError,
 	CorrectionUnavailableError,
@@ -7,17 +8,18 @@ import {
 	EmptySubmissionError,
 	ExerciseSetNotFoundError,
 	GuardianCannotGenerateError,
-	NoSnapshotError,
 	SetNotSubmittedError,
 	StudentOnlyActionError,
 	UnknownAccessCodeError,
 	DAILY_PRACTICE_MAX_MINUTES,
 	DAILY_PRACTICE_MIN_MINUTES,
 	displaySubjectLabel,
+	displayGrade,
 	exerciseTrack,
 	formatStudentAccessCode,
 	generateStudentAccessCode,
 	hashStudentAccessCode,
+	hasStarted,
 	isCompleteStudentAccessCode,
 	normalizeAnswer,
 	NothingToPracticeError,
@@ -29,6 +31,8 @@ import {
 	snapshotFingerprint,
 	withSessionSummary,
 	studentAccessCodeHint,
+	type ExerciseFacts,
+	practiceTotals, fraction, STATS_PAGE_SIZE,
 	type Clock,
 	type EdayaContextPort,
 	type ExerciseAudience,
@@ -38,6 +42,7 @@ import {
 	type GuardianActor,
 	type GuardianChild,
 	type GuardianChildrenPort,
+	type GuardianChildrenListing,
 	type GuardianPrincipal,
 	type IdGenerator,
 	type IssuedStudentAccessCode,
@@ -54,6 +59,7 @@ import {
 	type PracticePlanRepository,
 	type PracticeSettingsRepository,
 	type SessionActor,
+	type SnapshotCheck,
 	type SnapshotRepository,
 	type StudentAccessCode,
 	type StudentAccessCodeRepository,
@@ -68,6 +74,7 @@ import {
 	isPracticeIntent,
 	learnerQueryForIssuedCode,
 } from "@edaya-spark/domain";
+import { HISTORY_PAGE_SIZE, historyCursor, historyPosition } from "./exercise-history.ts";
 
 export type AppPorts = {
 	edaya: EdayaContextPort;
@@ -92,14 +99,22 @@ export type GuardianChildView = GuardianChild & {
 };
 
 export class EdayaSparkApp {
+	private readonly guardianRequests = new WeakMap<GuardianActor, GuardianChildrenListing>();
+	private readonly pulls = new Map<string, Promise<LearnerAcademicSnapshot>>();
+
 	constructor(private readonly ports: AppPorts) {}
 
 	async resolveGuardian(principal: GuardianPrincipal): Promise<GuardianActor> {
+		return this.withGuardianRequest(principal, async guardian => guardian);
+	}
+
+	/** Use one fresh relationship lookup for the lifetime of this authenticated HTTP request. */
+	async withGuardianRequest<T>(principal: GuardianPrincipal, handle: (guardian: GuardianActor) => Promise<T>): Promise<T> {
 		const listing = await this.ports.children.listChildren({
 			subjectId: principal.subjectId,
 			email: principal.email,
 		});
-		return {
+		const guardian: GuardianActor = {
 			role: "guardian",
 			subjectId: principal.subjectId,
 			schoolId: listing.schoolId,
@@ -109,6 +124,12 @@ export class EdayaSparkApp {
 				|| principal.email
 				|| "Parent",
 		};
+		this.guardianRequests.set(guardian, listing);
+		try {
+			return await handle(guardian);
+		} finally {
+			this.guardianRequests.delete(guardian);
+		}
 	}
 
 	async listChildren(guardian: GuardianActor): Promise<{
@@ -116,11 +137,7 @@ export class EdayaSparkApp {
 		displayName: string;
 		children: GuardianChildView[];
 	}> {
-		const listing = isDemoGuardian(guardian)
-			? demoFamilyListing(guardian)
-			: await this.ports.children.listChildren({
-				subjectId: guardian.subjectId,
-			});
+		const listing = await this.guardianListing(guardian);
 		const children: GuardianChildView[] = [];
 		for (const child of listing.children) {
 			const active = await this.ports.codes.getActiveByStudentId(child.studentId);
@@ -221,32 +238,42 @@ export class EdayaSparkApp {
 		query: LearnerContextQuery,
 		options: { force?: boolean } = {},
 	): Promise<LearnerAcademicSnapshot> {
-		const current = await this.ports.snapshots.getCurrent(query);
-		if (
-			current
-			&& !options.force
-			&& (current.context.timetable?.length ?? 0) > 0
-			&& this.isWithinDebounce(current.createdAt)
-		) {
-			return current;
+		const scope = await this.snapshotScope(query);
+		const previous = await this.ports.snapshots.getCheck(query, scope);
+		if (!options.force && previous && this.isWithinDebounce(previous.checkedAt)) return previous.snapshot;
+		const key = JSON.stringify([query.schoolId, query.studentId, scope]);
+		const pending = this.pulls.get(key);
+		if (pending) return pending;
+		const pull = this.refreshSnapshot(query, scope, previous);
+		this.pulls.set(key, pull);
+		try {
+			return await pull;
+		} finally {
+			this.pulls.delete(key);
 		}
+	}
 
+	private async snapshotScope(query: LearnerContextQuery): Promise<string> {
+		// Live checks created before complete entity pagination may describe a partial snapshot.
+		return JSON.stringify([query.contextSource === "fixture" ? "fixture" : "live-v2", await this.ports.edaya.cacheScope?.(query), this.ports.focus.packVersion()]);
+	}
+
+	private async refreshSnapshot(query: LearnerContextQuery, scope: string, previous: SnapshotCheck | null) {
 		const context = await this.ports.edaya.pullLearnerContext(query);
 		const packVersion = this.ports.focus.packVersion();
 		const fingerprint = snapshotFingerprint(context, packVersion);
-		if (current?.fingerprint === fingerprint) return current;
-
-		const snapshot: LearnerAcademicSnapshot = {
-			id: this.ports.ids.next(),
-			schoolId: query.schoolId,
-			studentId: query.studentId,
-			fingerprint,
-			packVersion,
-			createdAt: this.ports.clock.nowIso(),
-			context,
+		const current = previous?.snapshot ?? await this.ports.snapshots.getCurrent(query);
+		const checkedAt = this.ports.clock.nowIso();
+		const snapshot = current?.fingerprint === fingerprint ? current : {
+			id: this.ports.ids.next(), schoolId: query.schoolId, studentId: query.studentId,
+			fingerprint, packVersion, createdAt: checkedAt, context,
 		};
-		await this.ports.snapshots.save(snapshot);
-		return snapshot;
+		// A rotation or revocation during the fetch invalidates its cache scope.
+		if (scope !== await this.snapshotScope(query)) throw new Error("Learner context changed during refresh");
+		const committed = await this.ports.snapshots.publishCheck(scope, previous, {
+			revision: this.ports.ids.next(), checkedAt, snapshot,
+		});
+		return committed.snapshot;
 	}
 
 	async getHome(
@@ -292,6 +319,63 @@ export class EdayaSparkApp {
 		};
 	}
 
+	async getHomeOverview(query: LearnerContextQuery, audience: ExerciseAudience = "student") {
+		const now = this.now();
+		const snapshot = await this.syncSnapshot(query);
+		const [plan, settings] = await Promise.all([this.resolveDailyPlan(query, snapshot, now), this.ports.practiceSettings.get(query)]);
+		const lessons = plan.tracks.flatMap(track => trackItems(track).map(item => ({ track: track.kind, lessonId: item.lesson.id })));
+		const data = await this.ports.sets.practiceWindow(query, { kind: "home", snapshotId: snapshot.id, lessons });
+		const tracks = plan.tracks.map(track => presentPlanTrack(track, lessonId => {
+			const fact = data.planned.find(f => f.track === track.kind && f.lessonId === lessonId);
+			return { currentSet: fact ? homeExercise(fact, audience) : null, canGenerate: track.available && (!fact || fact.upgradable) };
+		}));
+		const primary = primaryTrack(plan);
+		const totals = practiceTotals(data.totals, audience);
+		return { snapshot, focus: primary?.focus ?? null, lessonTitle: primary?.lesson.title ?? "",
+			focusIntent: primary?.focus.intent ?? null, planningDate: planningDateKey(now),
+			currentSet: tracks.find(t => t.kind === "revision")?.currentSet ?? null,
+			session: { summary: plan.summary, totalMinutes: plan.totalMinutes, tracks },
+			history: data.rows.map(row => homeExercise(row, audience)), practice: totals.practice,
+			...(audience === "guardian" ? { releasableCount: totals.eligibleCount } : {}),
+			autoReleaseCorrection: settings?.autoReleaseCorrection ?? false };
+	}
+
+	async getChildHomeOverview(guardian: GuardianActor, studentId: string) {
+		const child = await this.requireLinkedChild(guardian, studentId);
+		const [home, code] = await Promise.all([
+			this.getHomeOverview(childQuery(guardian, child), "guardian"), this.ports.codes.getActiveByStudentId(child.studentId),
+		]);
+		return { home, child: { ...child, accessCode: code?.schoolId === child.schoolId ? { hint: code.displayHint } : null } };
+	}
+
+	async getPracticeStats(query: LearnerContextQuery, audience: ExerciseAudience, after?: string) {
+		const position = historyPosition(query, after, "stats");
+		const window = { kind: "stats" as const, after: position && { at: position.generatedAt, id: position.id } };
+		const [snapshot, data] = await Promise.all([this.syncSnapshot(query), this.ports.sets.practiceWindow(query, window)]);
+		const plan = await this.resolveDailyPlan(query, snapshot, this.now());
+		const labels = new Map(plan.tracks.flatMap(track => trackItems(track).map(item => [item.lesson.id, item.lesson] as const)));
+		const totals = practiceTotals(data.totals, audience);
+		const rows = data.rows.slice(0, STATS_PAGE_SIZE);
+		const last = rows.at(-1);
+		return { firstName: snapshot.context.student.firstName, grade: displayGrade(snapshot.context.student),
+			practice: totals.practice, scoredSeries: totals.scoredSeries, breakdown: { ...totals.breakdown, series: rows.map(row => {
+				const lesson = labels.get(row.lessonId);
+				return { id: row.id, track: row.track, status: row.status, at: row.activityAt, lessonTitle: lesson?.title ?? null,
+					subjectLabel: lesson ? displaySubjectLabel(lesson.subject) || lesson.subject : null,
+					scored: Boolean(row.counts.scored), ...fraction(row.counts.correct, row.counts.total) };
+			}) }, next: last && data.rows.length > rows.length ? historyCursor(query, { id: last.id, generatedAt: last.activityAt }, "stats") : null };
+	}
+
+	async getChildPracticeStats(guardian: GuardianActor, studentId: string, after?: string) {
+		const child = await this.requireLinkedChild(guardian, studentId);
+		return this.getPracticeStats(childQuery(guardian, child), "guardian", after);
+	}
+
+	async releaseChildBatch(guardian: GuardianActor, studentId: string) {
+		const child = await this.requireLinkedChild(guardian, studentId);
+		return this.ports.sets.releaseEligible(childQuery(guardian, child), this.ports.clock.nowIso());
+	}
+
 	async generate(
 		actor: SessionActor,
 		track: PracticeTrackKind = "revision",
@@ -299,43 +383,91 @@ export class EdayaSparkApp {
 	): Promise<ExerciseSet> {
 		if (actor.role !== "student") throw new GuardianCannotGenerateError();
 		const query = learnerRef(actor);
-		const snapshot = await this.ensureSnapshot(query);
+		const snapshot = await this.syncSnapshot(query);
 		const plan = await this.resolveDailyPlan(query, snapshot, this.now());
+		return this.generatePlanned(query, snapshot, plan, track, lessonId);
+	}
+
+	async generateBatch(actor: SessionActor, requests: readonly { track: PracticeTrackKind; lessonId: string }[]) {
+		if (actor.role !== "student") throw new GuardianCannotGenerateError();
+		if (requests.length > 24) throw new DomainError("INVALID_BATCH", "La sélection contient trop de leçons.");
+		const items: {
+			track: PracticeTrackKind;
+			lessonId: string;
+			status: "created" | "existing" | "pending" | "failed";
+			setId?: string;
+			message?: string;
+		}[] = [];
+		if (!requests.length) return { items };
+		const query = learnerRef(actor);
+		const snapshot = await this.syncSnapshot(query);
+		const plan = await this.resolveDailyPlan(query, snapshot, this.now());
+		const unique = new Map(requests.map((row) => [JSON.stringify([row.track, row.lessonId]), row]));
+		for (const row of unique.values()) {
+			try {
+				const set = await this.generatePlanned(query, snapshot, plan, row.track, row.lessonId);
+				items.push({ ...row, status: "created", setId: set.id });
+			} catch (error) {
+				if (error instanceof AlreadyGeneratedError)
+					items.push({ ...row, status: "existing", setId: error.existingSetId });
+				else if (error instanceof GenerationInProgressError)
+					items.push({ ...row, status: "pending", message: error.message });
+				else if (error instanceof DomainError) items.push({ ...row, status: "failed", message: error.message });
+				else
+					items.push({
+						...row,
+						status: "failed",
+						message: "Impossible de préparer cette série. Réessaie dans un instant.",
+					});
+			}
+		}
+		return { items };
+	}
+
+	private async generatePlanned(
+		query: LearnerContextQuery,
+		snapshot: LearnerAcademicSnapshot,
+		plan: PracticeSessionPlan,
+		track: PracticeTrackKind,
+		lessonId?: string,
+	) {
 		const chosen = plan.tracks.find((item) => item.kind === track);
 		const item = trackItem(chosen, lessonId);
 		if (!chosen?.available || !item) {
 			if (plan.tracks.every((entry) => !entry.available)) throw new NothingToPracticeError();
 			throw new DomainError("TRACK_UNAVAILABLE", "Cette piste n'a pas de série à préparer.");
 		}
-		const plannedIds = new Set(trackItems(chosen).map((entry) => entry.lesson.id));
-		const onTrack = (await this.ports.sets.listByStudentId(query)).filter((set) =>
-			set.snapshotId === snapshot.id && exerciseTrack(set) === track
-		);
-		const existing = onTrack.find((set) => set.lessonId === item.lesson.id)
-			?? onTrack.find((set) =>
-				!plannedIds.has(set.lessonId)
-				&& !set.submittedAt
-				&& !hasStarted(set)
-			)
-			?? null;
-		const replace = existing !== null && !blocksRegeneration(existing, item.lesson.id);
-		if (existing && !replace) {
-			throw new AlreadyGeneratedError(existing.id);
-		}
-
-		const generated = await this.ports.generator.generate({
-			snapshot,
-			lesson: item.lesson,
-			focus: item.focus,
-			plannedMinutes: item.minutes,
-		});
-		const set: ExerciseSet = {
-			...(replace && existing ? { ...generated, id: existing.id } : generated),
+		const plannedIds = trackItems(chosen).map((entry) => entry.lesson.id);
+		const claim = {
+			schoolId: query.schoolId,
+			studentId: query.studentId,
+			snapshotId: snapshot.id,
 			track,
-			plannedMinutes: item.minutes,
+			lessonId: item.lesson.id,
+			owner: crypto.randomUUID(),
 		};
-		await this.ports.sets.save(set);
-		return presentExerciseSet(set, "student");
+		const sets = this.ports.sets;
+		if (!(await sets.claimGeneration(claim))) throw new GenerationInProgressError();
+		try {
+			const existing = await sets.findForGeneration(query, snapshot.id, track, item.lesson.id, plannedIds);
+			if (existing && blocksRegeneration(existing, item.lesson.id)) throw new AlreadyGeneratedError(existing.id);
+			const generated = await this.ports.generator.generate({
+				snapshot,
+				lesson: item.lesson,
+				focus: item.focus,
+				plannedMinutes: item.minutes,
+			});
+			const set = await sets.commitGeneration(
+				claim,
+				{ ...generated, track, plannedMinutes: item.minutes },
+				existing,
+			);
+			if (!set) throw new GenerationInProgressError();
+			return presentExerciseSet(set, "student");
+		} catch (error) {
+			await sets.releaseGeneration(claim);
+			throw error;
+		}
 	}
 
 	async listSets(
@@ -353,6 +485,46 @@ export class EdayaSparkApp {
 	): Promise<ExerciseSet | null> {
 		const set = await this.requireOwnedSet(query, setId);
 		return set ? presentExerciseSet(set, audience) : null;
+	}
+
+	async getSetDetail(query: LearnerContextQuery, setId: string, audience: ExerciseAudience = "student", child?: GuardianChild) {
+		const scope = await this.snapshotScope(query);
+		const set = await this.getSet(query, setId, audience);
+		if (!set) return null;
+		const grade = await this.readDisplayGrade(query, scope, child);
+		return { set, grade };
+	}
+
+	async getChildSetDetail(guardian: GuardianActor, studentId: string, setId: string) {
+		const child = await this.requireLinkedChild(guardian, studentId);
+		return this.getSetDetail(childQuery(guardian, child), setId, "guardian", child);
+	}
+
+	async getHistoryPage(query: LearnerContextQuery, after?: string, child?: GuardianChild) {
+		const scope = await this.snapshotScope(query);
+		const position = historyPosition(query, after);
+		const [rows, grade] = await Promise.all([
+			this.ports.sets.historyPage(query, position, HISTORY_PAGE_SIZE + 1),
+			this.readDisplayGrade(query, scope, child),
+		]);
+		const items = rows.slice(0, HISTORY_PAGE_SIZE);
+		const next = rows.length > HISTORY_PAGE_SIZE ? historyCursor(query, items[HISTORY_PAGE_SIZE - 1]!) : null;
+		return { items, next, grade };
+	}
+
+	async getChildHistoryPage(guardian: GuardianActor, studentId: string, after?: string) {
+		const child = await this.requireLinkedChild(guardian, studentId);
+		const page = await this.getHistoryPage(childQuery(guardian, child), after, child);
+		return { ...page, firstName: child.firstName };
+	}
+
+	private async readDisplayGrade(query: LearnerContextQuery, scope: string, child?: GuardianChild) {
+		if (child?.classLabel || child?.gradeLevel) return displayGrade(child);
+		const grade = await this.ports.snapshots.getCurrentGrade(query, scope);
+		if (grade) return grade;
+		// An older installation or a rotated integration may have no snapshot in this scope yet.
+		const snapshot = await this.syncSnapshot(query);
+		return displayGrade(snapshot.context.student);
 	}
 
 	async submitSet(
@@ -545,44 +717,19 @@ export class EdayaSparkApp {
 		audience: ExerciseAudience,
 		sets: ExerciseSet[],
 	): Promise<HomeTrack> {
-		const items = trackItems(track).map((item) => {
-			const stored = sets.find((set) =>
-				set.snapshotId === snapshotId
-				&& exerciseTrack(set) === track.kind
-				&& set.lessonId === item.lesson.id
-			) ?? null;
-			const current = shownSet(stored, item.lesson.id);
-			return {
-				lessonId: item.lesson.id,
-				lessonTitle: item.lesson.title,
-				subjectLabel: displaySubjectLabel(item.lesson.subject) || item.lesson.subject,
-				minutes: item.minutes,
-				assessmentLabel: item.assessmentLabel,
-				questionTarget: plannedQuestionCount(item.focus.proposals),
-				canGenerate: track.available && (stored === null || !blocksRegeneration(stored, item.lesson.id)),
-				currentSet: current ? presentExerciseSet(current, audience) : null,
-			};
+		return presentPlanTrack(track, (lessonId) => {
+			const stored = sets.find(set => set.snapshotId === snapshotId && exerciseTrack(set) === track.kind && set.lessonId === lessonId) ?? null;
+			const current = shownSet(stored, lessonId);
+			return { canGenerate: track.available && (stored === null || !blocksRegeneration(stored, lessonId)),
+				currentSet: current ? presentExerciseSet(current, audience) : null };
 		});
-		const first = items[0];
-		return {
-			kind: track.kind,
-			minutes: track.minutes,
-			available: track.available,
-			lessonTitle: first?.lessonTitle ?? null,
-			subjectLabel: first?.subjectLabel ?? null,
-			assessmentLabel: track.assessmentLabel ?? first?.assessmentLabel ?? null,
-			currentSet: first?.currentSet ?? null,
-			questionTarget: first?.questionTarget ?? 0,
-			canGenerate: items.some((item) => item.canGenerate),
-			items,
-		};
 	}
 
 	private async requireOwnedSet(
 		query: LearnerContextQuery,
 		setId: string,
 	): Promise<ExerciseSet | null> {
-		const set = await this.ports.sets.getById(setId);
+		const set = await this.ports.sets.getById(setId, query);
 		if (
 			!set
 			|| set.studentId !== query.studentId
@@ -594,33 +741,23 @@ export class EdayaSparkApp {
 	}
 
 	private async currentSetFor(query: LearnerContextQuery): Promise<ExerciseSet | null> {
-		const snapshot = await this.ports.snapshots.getCurrent(query);
-		if (!snapshot) return null;
+		const snapshot = await this.syncSnapshot(query);
 		return this.ports.sets.findBySnapshotId(snapshot.id);
+	}
+
+	private async guardianListing(guardian: GuardianActor) {
+		if (isDemoGuardian(guardian)) return demoFamilyListing(guardian);
+		return this.guardianRequests.get(guardian) ?? this.ports.children.listChildren({ subjectId: guardian.subjectId });
 	}
 
 	private async requireLinkedChild(
 		guardian: GuardianActor,
 		studentId: string,
 	): Promise<GuardianChild> {
-		const listing = isDemoGuardian(guardian)
-			? demoFamilyListing(guardian)
-			: await this.ports.children.listChildren({
-				subjectId: guardian.subjectId,
-			});
+		const listing = await this.guardianListing(guardian);
 		const child = listing.children.find((item) => item.studentId === studentId);
 		if (!child) throw new ChildNotLinkedError();
 		return child;
-	}
-
-	private async ensureSnapshot(
-		query: LearnerContextQuery,
-	): Promise<LearnerAcademicSnapshot> {
-		const current = await this.ports.snapshots.getCurrent(query);
-		if (current) return current;
-		const synced = await this.syncSnapshot(query, { force: true });
-		if (!synced) throw new NoSnapshotError();
-		return synced;
 	}
 
 	private isWithinDebounce(createdAt: string): boolean {
@@ -629,7 +766,7 @@ export class EdayaSparkApp {
 		const created = Date.parse(createdAt);
 		const now = Date.parse(this.ports.clock.nowIso());
 		if (Number.isNaN(created) || Number.isNaN(now)) return false;
-		return now - created < debounceMs;
+		return now >= created && now - created < debounceMs;
 	}
 }
 
@@ -696,16 +833,20 @@ export function learnerRef(actor: StudentActor): LearnerContextQuery {
 	return learnerQueryForIssuedCode(actor);
 }
 
+function childQuery(guardian: GuardianActor, child: GuardianChild): LearnerContextQuery {
+	return {
+		schoolId: child.schoolId,
+		studentId: child.studentId,
+		...(isDemoGuardian(guardian) ? { contextSource: "fixture" as const } : {}),
+	};
+}
+
 function isUpgradableSet(set: ExerciseSet | null): boolean {
 	return Boolean(
 		set
 		&& !set.submittedAt
 		&& set.questions.every((question) => !question.expectedAnswer),
 	);
-}
-
-function hasStarted(set: ExerciseSet): boolean {
-	return (set.answers ?? []).some((answer) => answer.value.trim() !== "");
 }
 
 function blocksRegeneration(existing: ExerciseSet, lessonId: string): boolean {
@@ -718,4 +859,39 @@ function shownSet(stored: ExerciseSet | null, lessonId: string): ExerciseSet | n
 	if (!stored || !lessonId) return stored;
 	if (stored.submittedAt || stored.lessonId === lessonId || hasStarted(stored)) return stored;
 	return null;
+}
+
+
+function presentPlanTrack<T>(track: PracticeTrackPlan, forLesson: (lessonId: string) => { currentSet: T | null; canGenerate: boolean }) {
+		const items = trackItems(track).map(item => {
+			return {
+				lessonId: item.lesson.id,
+				lessonTitle: item.lesson.title,
+				subjectLabel: displaySubjectLabel(item.lesson.subject) || item.lesson.subject,
+				minutes: item.minutes,
+				assessmentLabel: item.assessmentLabel,
+				questionTarget: plannedQuestionCount(item.focus.proposals),
+				...forLesson(item.lesson.id),
+			};
+		});
+		const first = items[0];
+		return {
+			kind: track.kind,
+			minutes: track.minutes,
+			available: track.available,
+			lessonTitle: first?.lessonTitle ?? null,
+			subjectLabel: first?.subjectLabel ?? null,
+			assessmentLabel: track.assessmentLabel ?? first?.assessmentLabel ?? null,
+			currentSet: first?.currentSet ?? null,
+			questionTarget: first?.questionTarget ?? 0,
+			canGenerate: items.some((item) => item.canGenerate),
+			items,
+		};
+}
+
+function homeExercise(fact: ExerciseFacts, audience: ExerciseAudience) {
+	return { id: fact.id, lessonId: fact.lessonId, track: fact.track, generatedAt: fact.generatedAt,
+		status: fact.status, questionCount: fact.questionCount, plannedMinutes: fact.plannedMinutes,
+		hasCorrection: fact.hasCorrection && (audience === "guardian" || fact.status === "released"),
+		canRelease: audience === "guardian" && Boolean(fact.counts.eligible) };
 }

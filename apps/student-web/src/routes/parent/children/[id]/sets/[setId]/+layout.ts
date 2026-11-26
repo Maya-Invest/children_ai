@@ -1,11 +1,7 @@
-import { error } from '@sveltejs/kit';
-import { findHomeSet } from '$lib/home-set';
+import { readPracticePage } from '$lib/exercise-detail';
+import { loadChildSet } from '$lib/parent-api';
 import type { LayoutLoad } from './$types';
 
-export const load: LayoutLoad = async ({ parent, params }) => {
-	const data = await parent();
-	const home = await data.home;
-	const set = findHomeSet(home, params.setId);
-	if (!set) error(404, 'Série introuvable');
-	return { set };
+export const load: LayoutLoad = ({ params }) => {
+	return readPracticePage(loadChildSet(params.id, params.setId));
 };

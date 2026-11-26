@@ -1,3 +1,5 @@
+import type { ExerciseHistoryRow } from './types';
+
 export type ExerciseStatusAudience = 'guardian' | 'student';
 
 type StatusSet = {
@@ -7,7 +9,7 @@ type StatusSet = {
 };
 
 export function exerciseStatusLabel(
-	set: StatusSet,
+	set: StatusSet | Pick<ExerciseHistoryRow, 'status'>,
 	options: {
 		audience: ExerciseStatusAudience;
 		firstName: string;
@@ -15,14 +17,16 @@ export function exerciseStatusLabel(
 	},
 ): string {
 	if (options.archived) return 'Archivé';
-	const hasAnswer = (set.answers ?? []).some((answer) => answer.value.trim().length > 0);
-	if (!set.submittedAt) {
-		if (hasAnswer) return 'En cours';
+	const status = 'status' in set ? set.status : set.submittedAt
+		? (set.correctionReleasedAt ? 'released' : 'submitted')
+		: (set.answers ?? []).some(answer => answer.value.trim().length > 0) ? 'started' : 'new';
+	if (status === 'started') return 'En cours';
+	if (status === 'new') {
 		return options.audience === 'guardian'
 			? `${options.firstName} n’a pas encore répondu`
 			: 'Pas débuté';
 	}
-	if (!set.correctionReleasedAt) {
+	if (status === 'submitted') {
 		return options.audience === 'guardian' ? 'Corrigé à rendre disponible' : 'En attente du corrigé';
 	}
 	return 'Corrigé ouvert';
@@ -30,10 +34,10 @@ export function exerciseStatusLabel(
 
 /** Bouton de la vue élève pour chaque état de série. */
 export function studentExerciseButtonLabel(
-	set: StatusSet,
+	set: StatusSet | Pick<ExerciseHistoryRow, 'status'>,
 	archived = false,
 ): 'Répondre' | 'Voir mes réponses' | 'Voir la correction' {
-	if (archived || set.correctionReleasedAt) return 'Voir la correction';
-	if (set.submittedAt) return 'Voir mes réponses';
+	if (archived || ('status' in set ? set.status === 'released' : set.correctionReleasedAt)) return 'Voir la correction';
+	if ('status' in set ? set.status === 'submitted' : set.submittedAt) return 'Voir mes réponses';
 	return 'Répondre';
 }

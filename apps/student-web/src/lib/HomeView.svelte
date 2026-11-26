@@ -7,10 +7,10 @@
 	import { corrigeFromPath } from '$lib/corrige-path';
 	import { openInPlace } from '$lib/corrige-nav';
 	import { exerciseStatusLabel, studentExerciseButtonLabel } from '$lib/exercise-status';
-	import { summarizePractice } from '$lib/revision-stats';
+	import { loadSet } from '$lib/api';
 	import { filterByResult, resultCounts } from '$lib/result-filter';
 	import { formatMarkDate } from '$lib/timetable';
-	import type { ExerciseSet, HomePayload, HomeTrack, HomeTrackItem, PracticeTrackKind, Question } from '$lib/types';
+	import type { ExerciseSet, ExerciseSetDetail, HomeExercise, HomePayload, HomeTrack, HomeTrackItem, PracticeTrackKind, Question } from '$lib/types';
 
 	type ListedExercise = {
 		id: string;
@@ -21,11 +21,9 @@
 		assessmentLabel: string | null;
 		status: string;
 		setId: string | null;
-		submitted: boolean;
-		correctionReleased: boolean;
 		hasCorrection: boolean;
-		hasAnyAnswer: boolean;
-		set: ExerciseSet | null;
+		canRelease: boolean;
+		set: HomeExercise | null;
 		track: PracticeTrackKind;
 		canGenerate: boolean;
 	};
@@ -35,16 +33,22 @@
 		onGenerate,
 		onGenerateAll,
 		onReleaseCorrection,
+		onReleaseAll,
+		readSet = loadSet,
 		onToggleAutoRelease,
 		resultsLink = '',
+		historyHref = '/app/history',
 		setHref,
 	}: {
 		home: HomePayload;
 		onGenerate?: (track: PracticeTrackKind, lessonId: string) => Promise<void> | void;
 		onGenerateAll?: () => Promise<void> | void;
-		onReleaseCorrection?: (setId: string) => Promise<void> | void;
+		onReleaseCorrection?: (setId: string) => Promise<void>;
+		onReleaseAll?: () => Promise<void>;
+		readSet?: (id: string) => Promise<ExerciseSetDetail>;
 		onToggleAutoRelease?: (checked: boolean) => Promise<void> | void;
 		resultsLink?: string;
+		historyHref?: string;
 		setHref?: (setId: string) => string;
 	} = $props();
 
@@ -69,7 +73,7 @@
 	let programmeLine = $derived(
 		home?.programmeLine || `${student.classLabel} · Programme officiel DPFC`,
 	);
-	let practice = $derived(summarizePractice(home?.history, home?.currentSet));
+	let practice = $derived(home.practice);
 	let questionTotal = $derived(practice.questionsWorked + practice.questionsOpen);
 	let revisionsHint = $derived(
 		practice.seriesCount === 0 ? 'Pas encore commencé' : 'séries terminées',
@@ -170,25 +174,7 @@
 	let viewingSetId = $derived(openedCorrige?.setId ?? null);
 	let resultFilter = $derived(openedCorrige?.filter ?? 'all');
 	let viewingExercise = $derived(listedExercises.find((item) => item.setId === viewingSetId) ?? null);
-	let viewingSet = $derived(viewingExercise?.set ?? null);
-	let viewingHasCorrection = $derived(viewingExercise?.hasCorrection ?? false);
-	let viewingHasAnyAnswer = $derived(viewingExercise?.hasAnyAnswer ?? false);
-	let viewingSubmitted = $derived(viewingExercise?.submitted ?? false);
-	let correctionCounts = $derived(resultCounts(viewingSet?.questions ?? []));
-	let visibleCorrectionQuestions = $derived(filterByResult(viewingSet?.questions ?? [], resultFilter));
-	let pendingCorrectionIds = $derived(
-		listedExercises
-			.filter(
-				(item) =>
-					Boolean(item.setId)
-					&& item.submitted
-					&& item.hasAnyAnswer
-					&& item.hasCorrection
-					&& !item.correctionReleased,
-			)
-			.map((item) => item.setId)
-			.filter((setId): setId is string => Boolean(setId)),
-	);
+	let detail = $derived(viewingSetId ? readSet(viewingSetId) : null);
 
 	function questionCountPhrase(count: number, adjective: 'travaillée' | 'ouverte') {
 		const plural = adjective === 'travaillée' ? 'travaillées' : 'ouvertes';
@@ -213,7 +199,7 @@
 		return (set.answers ?? []).some((answer) => answer.value.trim().length > 0);
 	}
 
-	function setStatus(set: ExerciseSet, archived: boolean) {
+	function setStatus(set: HomeExercise, archived: boolean) {
 		return exerciseStatusLabel(set, {
 			audience: isGuardian ? 'guardian' : 'student',
 			firstName: student.firstName,
@@ -221,9 +207,6 @@
 		});
 	}
 
-	function setTrack(set: ExerciseSet): PracticeTrackKind {
-		return set.track === 'homework' ? 'homework' : 'revision';
-	}
 
 	function formatDuration(minutes: number): string {
 		if (minutes <= 0) return '';
@@ -271,10 +254,8 @@
 					assessmentLabel: item.assessmentLabel,
 					status: 'À préparer',
 					setId: null,
-					submitted: false,
-					correctionReleased: false,
 					hasCorrection: false,
-					hasAnyAnswer: false,
+					canRelease: false,
 					set: null,
 					track: track.kind,
 					canGenerate: item.canGenerate,
@@ -283,7 +264,7 @@
 		}
 
 		for (const set of home?.history ?? []) {
-			if (seen[set.id] || setTrack(set) !== track.kind) continue;
+			if (seen[set.id] || set.track !== track.kind) continue;
 			seen[set.id] = true;
 			items.push(
 				toListedExercise(
@@ -317,7 +298,7 @@
 	}
 
 	function toListedExercise(
-		set: ExerciseSet,
+		set: HomeExercise,
 		title: string,
 		archived = false,
 		minutes = 0,
@@ -325,23 +306,19 @@
 		canGenerate = false,
 		lessonId = set.lessonId,
 	): ListedExercise {
-		const hasCorrection = hasCompleteCorrection(set);
-		const hasAnswer = hasAnyAnswer(set);
 		return {
 			id: set.id,
 			lessonId,
 			title,
-			detail: questionDetail(set.questions.length, 0),
+			detail: questionDetail(set.questionCount, 0),
 			minutes,
 			assessmentLabel,
 			status: setStatus(set, archived),
 			setId: set.id,
-			submitted: Boolean(set.submittedAt),
-			correctionReleased: Boolean(set.correctionReleasedAt),
-			hasCorrection,
-			hasAnyAnswer: hasAnswer,
+			hasCorrection: set.hasCorrection,
+			canRelease: set.canRelease,
 			set,
-			track: setTrack(set),
+			track: set.track,
 			canGenerate,
 		};
 	}
@@ -445,14 +422,11 @@
 	}
 
 	async function generateAllCorrections() {
-		if (!onReleaseCorrection || pendingCorrectionIds.length === 0) return;
-		const ids = [...pendingCorrectionIds];
+		if (!onReleaseAll || !home.releasableCount) return;
 		releasingAll = true;
 		error = '';
 		try {
-			for (const setId of ids) {
-				await onReleaseCorrection(setId);
-			}
+			await onReleaseAll();
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : 'Impossible de générer les corrections';
 		} finally {
@@ -612,28 +586,24 @@
 		<p class="mt-2 font-bold text-clay">{settingsError}</p>
 	{/if}
 
-	{#if canStudentGenerate || !isGuardian}
-		<div class="mt-8 flex flex-wrap gap-3">
-			{#if canStudentGenerate}
-				<button
-					class="rounded-full bg-clay px-6 py-3 text-lg font-extrabold text-white disabled:opacity-60"
-					onclick={generateAll}
-					disabled={!generateAllEnabled || busy}
-					type="button"
-				>
-					{pendingTrack === 'all' ? 'Préparation…' : 'Tout générer'}
-				</button>
-			{/if}
-			{#if !isGuardian}
-				<a
-					class="rounded-full bg-white px-6 py-3 text-lg font-extrabold text-ink"
-					href={resolve('/app/history')}
-				>
-					Voir l’historique
-				</a>
-			{/if}
-		</div>
-	{/if}
+	<div class="mt-8 flex flex-wrap gap-3">
+		{#if canStudentGenerate}
+			<button
+				class="rounded-full bg-clay px-6 py-3 text-lg font-extrabold text-white disabled:opacity-60"
+				onclick={generateAll}
+				disabled={!generateAllEnabled || busy}
+				type="button"
+			>
+				{pendingTrack === 'all' ? 'Préparation…' : 'Tout générer'}
+			</button>
+		{/if}
+		<a
+			class="rounded-full bg-white px-6 py-3 text-lg font-extrabold text-ink"
+			href={historyHref}
+		>
+			Voir l’historique
+		</a>
+	</div>
 	{#if busy}
 		<div class="mt-4" role="status" aria-live="polite">
 			<div class="flex items-center justify-between gap-3 text-xs font-extrabold text-ink/70">
@@ -661,18 +631,18 @@
 		</p>
 	{/if}
 
-	<div class={['relative mt-8 space-y-4', viewingSet && 'min-h-[28rem]']}>
+	<div class={['relative mt-8 space-y-4', detail && 'min-h-[28rem]']}>
 		{#each trackLists as block (block.track.kind)}
 			<div class="overflow-hidden rounded-[1.75rem] bg-forest/[0.06] p-4 ring-1 ring-forest/10 sm:p-5">
 				<div class="flex flex-wrap items-center justify-between gap-3">
 					<p class="text-xs font-extrabold uppercase tracking-[0.16em] text-forest">
 						{blockTitle(block.track.kind)}
 					</p>
-					{#if block.track.kind === 'revision' && isGuardian && pendingCorrectionIds.length > 0}
+					{#if block.track.kind === 'revision' && isGuardian && (home.releasableCount ?? 0) > 0}
 						<button
 							class="shrink-0 rounded-full bg-clay px-3 py-2 text-xs font-extrabold text-white disabled:opacity-50"
 							type="button"
-							disabled={!onReleaseCorrection || releasingAll || Boolean(releasingId)}
+							disabled={!onReleaseAll || releasingAll || Boolean(releasingId)}
 							onclick={generateAllCorrections}
 						>
 							{releasingAll ? 'Ouverture…' : 'Ouvrir tous les corrigés'}
@@ -713,6 +683,7 @@
 									<a
 										class="rounded-full bg-forest px-3 py-2 text-xs font-extrabold text-white"
 										{href}
+										data-sveltekit-preload-data="off"
 										onclick={(event) => openInPlace(event, href)}
 									>
 										Voir la correction
@@ -741,14 +712,12 @@
 							<a
 								class="rounded-full bg-forest px-3 py-2 text-xs font-extrabold text-white"
 								{href}
+								data-sveltekit-preload-data="off"
 								onclick={(event) => openInPlace(event, href)}
 							>
 								{exercise.hasCorrection ? 'Voir le corrigé' : 'Voir la série'}
 							</a>
-							{#if exercise.submitted
-								&& exercise.hasAnyAnswer
-								&& exercise.hasCorrection
-								&& !exercise.correctionReleased}
+							{#if exercise.canRelease}
 								<button
 									class="rounded-full bg-clay px-3 py-2 text-xs font-extrabold text-white disabled:opacity-50"
 									type="button"
@@ -771,8 +740,16 @@
 				{/if}
 			</div>
 		{/each}
-		{#if viewingSet}
-			{@const openSet = viewingSet}
+		{#if detail}
+			{#await detail}
+				<p class="absolute inset-0 z-10 bg-paper p-4" role="status">Chargement de la série…</p>
+			{:then loaded}
+			{@const openSet = loaded.set}
+			{@const viewingHasCorrection = hasCompleteCorrection(openSet)}
+			{@const viewingHasAnyAnswer = hasAnyAnswer(openSet)}
+			{@const viewingSubmitted = Boolean(openSet.submittedAt)}
+			{@const correctionCounts = resultCounts(openSet.questions)}
+			{@const visibleCorrectionQuestions = filterByResult(openSet.questions, resultFilter)}
 			<div
 				class="absolute inset-0 z-10 flex flex-col overflow-hidden rounded-[1.75rem] bg-paper p-4 shadow-card sm:p-5"
 				role="dialog"
@@ -861,6 +838,12 @@
 					{/if}
 				</div>
 			</div>
+			{:catch}
+				<div class="absolute inset-0 z-10 bg-paper p-4" role="alert">
+					La série n’a pas pu être chargée.
+					<button type="button" onclick={closeCorrection}>Fermer</button>
+				</div>
+			{/await}
 		{/if}
 	</div>
 	{#if error}

@@ -1,8 +1,7 @@
 <script lang="ts">
 	import StatsView from '$lib/StatsView.svelte';
-	import type { HomePayload } from '$lib/types';
-
-	let { data }: { data: { home: HomePayload } } = $props();
+	import type { PageData } from './$types';
+	let { data }: { data: PageData } = $props();
 </script>
 
-<StatsView home={data.home} backHref="/app" />
+<StatsView stats={data.stats} backHref={data.backHref} after={data.after} audience="student" />

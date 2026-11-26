@@ -14,4 +14,6 @@ export async function runMigrations(
 		? await import("drizzle-orm/pglite/migrator")
 		: await import("drizzle-orm/node-postgres/migrator");
 	await migrate(db as never, { migrationsFolder });
+	const { backfillPracticeFacts } = await import("./practice-overview.ts");
+	await backfillPracticeFacts(db as import("./repositories.ts").SparkDb);
 }

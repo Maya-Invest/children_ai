@@ -167,6 +167,7 @@ describe("HttpEdayaContext", () => {
 		]);
 		expect(context.observations).toEqual(["Fragile sur les fractions."]);
 		expect(context.rank?.rank).toBe(18);
+		expect(context.attendance?.presentRate).toBe(0.5);
 		expect(context.classProgress).toEqual([
 			{ subject: "Mathématiques", subjectMatter: "Fractions", completedPercentage: 45 },
 			{ subject: "Français", subjectMatter: "Lecture", completedPercentage: 30 },
@@ -325,7 +326,7 @@ describe("HttpEdayaContext", () => {
 		expect(listing.displayName).toBe("Awa Diallo");
 	});
 
-	test("reuses resolve-guardian within the cache window", async () => {
+	test("observes an updated guardian link on the next lookup", async () => {
 		const vault = new MemorySchoolIntegrationVault();
 		vault.put(
 			demoSchoolCredentials({
@@ -346,7 +347,7 @@ describe("HttpEdayaContext", () => {
 				return new Response(JSON.stringify({
 					schoolId: "school-uuid",
 					displayName: "Awa Diallo",
-					children: [
+					children: resolveCalls > 1 ? [] : [
 						{ studentId: "stu-live-1", schoolId: "school-uuid", firstName: "Kofi", lastName: "Mensah" },
 					],
 				}));
@@ -355,8 +356,9 @@ describe("HttpEdayaContext", () => {
 
 		const first = await edaya.listChildren({ subjectId: "sub-parent" });
 		const second = await edaya.listChildren({ subjectId: "sub-parent" });
-		expect(resolveCalls).toBe(1);
-		expect(second).toEqual(first);
+		expect(resolveCalls).toBe(2);
+		expect(first.children).toHaveLength(1);
+		expect(second.children).toHaveLength(0);
 	});
 
 	test("loads chapter progress in two EDAYA waves instead of one call per chapter", async () => {
@@ -416,6 +418,41 @@ describe("HttpEdayaContext", () => {
 		expect(calls.filter((url) => url.includes("/class-subject-matters/list"))).toHaveLength(1);
 		expect(calls.filter((url) => url.includes("/subject-matters/list"))).toHaveLength(1);
 		expect(calls.some((url) => url.includes("/class-subject-progress/list"))).toBe(false);
+	});
+
+	test("rejects a failed or malformed second chapter page and retries from the beginning", async () => {
+		const vault = new MemorySchoolIntegrationVault();
+		vault.put(demoSchoolCredentials({ schoolId: FIXTURE_SCHOOL_ID, edayaApiBaseUrl: "http://localhost:9999" }));
+		let secondPage: "unavailable" | "malformed" | "healthy" = "unavailable";
+		let starts = 0;
+		const chapter = (i: number) => ({
+			id: `link-${String(i).padStart(3, "0")}`, classSubjectId: "ci-cs-math",
+			subjectMatterId: "sm-1", completedPercentage: 10,
+		});
+		const edaya = new HttpEdayaContext({
+			credentials: vault,
+			fetchImpl: async (input, init) => {
+				const url = String(input);
+				const query = JSON.parse(String(init?.body ?? "{}"));
+				if (url.endsWith("/class-subject-matters/list")) {
+					if (!query.$and) {
+						starts++;
+						return jsonResponse(Array.from({ length: query.$limit }, (_, index) => chapter(index)));
+					}
+					if (secondPage === "unavailable") return new Response(null, { status: 503 });
+					if (secondPage === "malformed") return jsonResponse({ data: [null] });
+					return jsonResponse([chapter(200)]);
+				}
+				return jsonResponse(payloadFor(url, query));
+			},
+		});
+		const read = () => edaya.pullLearnerContext({ schoolId: FIXTURE_SCHOOL_ID, studentId: "ci-s1" });
+		await expect(read()).rejects.toBeInstanceOf(EdayaContextFetchError);
+		secondPage = "malformed";
+		await expect(read()).rejects.toBeInstanceOf(EdayaContextFetchError);
+		secondPage = "healthy";
+		expect((await read()).classProgress).toHaveLength(201);
+		expect(starts).toBe(3);
 	});
 
 	test("fails closed when the student belongs to another school", async () => {
@@ -604,7 +641,7 @@ function payloadFor(url: string, body: Record<string, string>): unknown[] {
 	if (url.endsWith("/class-subject-progress/list")) {
 		return [{ classSubjectMatterId: "csm-1", completedPercentage: 45 }];
 	}
-	if (url.endsWith("/attendances/list")) {
+	if (url.endsWith("/attendance/list")) {
 		return [
 			{ studentId: "ci-s1", status: "present" },
 			{ studentId: "ci-s1", status: "absent" },

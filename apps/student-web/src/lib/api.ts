@@ -1,6 +1,6 @@
 import { env } from "$env/dynamic/public";
 import { getToken } from "./session";
-import type { ExerciseSet, GuardianActor, HomePayload, PracticeTrackKind } from "./types";
+import type { PracticeStatsPage, ExerciseHistoryPage, ExerciseSet, ExerciseSetDetail, GuardianActor, HomePayload, PracticeTrackKind } from "./types";
 
 const base = env.PUBLIC_API_URL ?? "http://localhost:8787";
 
@@ -15,9 +15,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 	if (!response.ok) {
 		const error = new Error(body.message ?? body.error ?? "Erreur réseau") as Error & {
 			code?: string;
+			existingSetId?: string;
 			status: number;
 		};
 		error.code = body.error;
+		error.existingSetId = body.existingSetId;
 		error.status = response.status;
 		throw error;
 	}
@@ -42,8 +44,10 @@ export function signInDemo() {
 }
 
 export function loadHome() {
-	return request<HomePayload>("/home");
+	return request<HomePayload>("/home/overview");
 }
+
+export const studentHomeDependency = 'spark:student-home';
 
 export function generateSet(track: PracticeTrackKind = "revision", lessonId?: string) {
 	return request<{ set: ExerciseSet }>("/exercise-sets/generate", {
@@ -52,8 +56,21 @@ export function generateSet(track: PracticeTrackKind = "revision", lessonId?: st
 	});
 }
 
+export function generateBatch(items: { track: PracticeTrackKind; lessonId: string }[]) {
+	return request<{
+		items: { status: 'created' | 'existing' | 'pending' | 'failed'; setId?: string; message?: string }[];
+	}>('/exercise-sets/generate-batch', {
+		method: 'POST',
+		body: JSON.stringify({ items }),
+	});
+}
+
 export function loadSet(id: string) {
-	return request<{ set: ExerciseSet }>(`/exercise-sets/${id}`);
+	return request<ExerciseSetDetail>(`/exercise-sets/${encodeURIComponent(id)}`);
+}
+
+export function loadExerciseHistory(after: string | null) {
+	return request<ExerciseHistoryPage>('/exercise-history' + (after === null ? '' : '?' + new URLSearchParams({ after })));
 }
 
 export function submitSet(id: string, answers: { questionId: string; value: string }[]) {
@@ -68,4 +85,8 @@ export function saveSetProgress(id: string, answers: { questionId: string; value
 		method: "POST",
 		body: JSON.stringify({ answers }),
 	});
+}
+
+export function loadPracticeStats(after: string | null) {
+	return request<PracticeStatsPage>('/practice-stats' + (after === null ? '' : '?' + new URLSearchParams({ after })));
 }

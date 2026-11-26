@@ -41,10 +41,16 @@ export class SchoolScopedEdayaContext implements EdayaContextPort {
 		private readonly inner: EdayaContextPort,
 	) {}
 
-	async pullLearnerContext(query: LearnerContextQuery): Promise<LearnerContext> {
+	async cacheScope(query: LearnerContextQuery): Promise<string> {
 		const active = await this.credentials.getActive(query.schoolId);
 		if (!active) throw new SchoolIntegrationMissingError(query.schoolId);
-		assertEdayaOriginAllowed(this.palier, active.integration.edayaApiBaseUrl);
+		const { edayaApiBaseUrl, academicYearId, rotatedAt } = active.integration;
+		assertEdayaOriginAllowed(this.palier, edayaApiBaseUrl);
+		return JSON.stringify([this.palier, edayaApiBaseUrl, academicYearId, rotatedAt]);
+	}
+
+	async pullLearnerContext(query: LearnerContextQuery): Promise<LearnerContext> {
+		await this.cacheScope(query);
 		return this.inner.pullLearnerContext(query);
 	}
 }
@@ -55,6 +61,11 @@ export class DualEdayaContext implements EdayaContextPort {
 		private readonly live: EdayaContextPort,
 		private readonly fixture: EdayaContextPort,
 	) {}
+
+	async cacheScope(query: LearnerContextQuery): Promise<string> {
+		const source = query.contextSource === "fixture" ? this.fixture : this.live;
+		return (await source.cacheScope?.(query)) ?? "";
+	}
 
 	async pullLearnerContext(query: LearnerContextQuery): Promise<LearnerContext> {
 		if (query.contextSource === "fixture") {

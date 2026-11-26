@@ -36,7 +36,8 @@ export type HttpEdayaContextOptions = {
 
 type JsonRecord = Record<string, unknown>;
 
-const CHILDREN_LIST_CACHE_MS = 10_000;
+const ENTITY_PAGE_SIZE = 200;
+const ID_BATCH_SIZE = 50;
 
 /**
  * Live EDAYA `/core/entities/{publicName}/list` adaptor.
@@ -45,7 +46,6 @@ const CHILDREN_LIST_CACHE_MS = 10_000;
 export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort {
 	private readonly fetchImpl: EdayaFetch;
 	private readonly now: () => Date;
-	private readonly childrenCache = new Map<string, { expiresAt: number; listing: GuardianChildrenListing }>();
 
 	constructor(private readonly options: HttpEdayaContextOptions) {
 		this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -58,12 +58,6 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 		const secret = resolve?.secret?.trim() ?? "";
 		if (!origin || !secret) {
 			return { schoolId: "", displayName: query.email ?? "Parent", children: [] };
-		}
-
-		const cacheKey = `${origin}:${query.subjectId}`;
-		const cached = this.childrenCache.get(cacheKey);
-		if (cached && cached.expiresAt > Date.now()) {
-			return cached.listing;
 		}
 
 		const response = await this.fetchImpl(`${origin}/internal/edaya-spark/resolve-guardian`, {
@@ -81,16 +75,11 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 			);
 		}
 		const parsed = parseResolveGuardian(text);
-		const listing = {
+		return {
 			schoolId: parsed.schoolId,
 			displayName: parsed.displayName || query.email || "Parent",
 			children: parsed.children,
 		};
-		this.childrenCache.set(cacheKey, {
-			expiresAt: Date.now() + CHILDREN_LIST_CACHE_MS,
-			listing,
-		});
-		return listing;
 	}
 
 	async pullLearnerContext(query: LearnerContextQuery): Promise<LearnerContext> {
@@ -111,75 +100,22 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 			) ?? enrollments.find((row) => asString(row.studentId) === query.studentId);
 
 		const classGroupId = enrollment ? asString(enrollment.classGroupId) : "";
-		const classGroups = classGroupId
-			? await this.list(credentials, "class-groups", { id: classGroupId })
-			: [];
-		const classGroup =
-			classGroups.find((row) => asString(row.id) === classGroupId) ?? classGroups[0];
+		const [placement, curriculum, assessments, results, notes, attendances, periods, reportCards, schedules] =
+			await Promise.all([
+				this.classPlacement(credentials, classGroupId),
+				this.curriculum(credentials, classGroupId),
+				classGroupId ? this.list(credentials, "assessments", { classGroupId }) : [],
+				this.list(credentials, "assessment-results", { studentId: query.studentId }),
+				this.list(credentials, "student-notes", { studentId: query.studentId }),
+				this.list(credentials, "attendance", { studentId: query.studentId }),
+				this.list(credentials, "academic-periods", { academicYearId: credentials.integration.academicYearId }),
+				this.list(credentials, "results", { studentId: query.studentId }),
+				classGroupId ? this.list(credentials, "schedules", { classGroupId }) : [],
+			]);
 
-		const [
-			gradeLevels,
-			subjects,
-			assessments,
-			results,
-			notes,
-			attendances,
-			years,
-			periods,
-			classSubjectsRaw,
-			reportCards,
-			schedules,
-		] = await Promise.all([
-			classGroup
-				? this.listOptional(credentials, "grade-levels", {
-						id: asString(classGroup.gradeLevelId),
-					})
-				: Promise.resolve([]),
-			this.listOptional(credentials, "subjects", { schoolId: query.schoolId }),
-			classGroupId
-				? this.listOptional(credentials, "assessments", { classGroupId })
-				: Promise.resolve([]),
-			this.listOptional(credentials, "assessment-results", {
-				studentId: query.studentId,
-			}),
-			this.listOptional(credentials, "student-notes", {
-				studentId: query.studentId,
-			}),
-			this.listOptional(credentials, "attendances", {
-				studentId: query.studentId,
-			}),
-			this.listOptional(credentials, "academic-years", {
-				id: credentials.integration.academicYearId,
-			}),
-			this.listOptional(credentials, "academic-periods", {
-				academicYearId: credentials.integration.academicYearId,
-			}),
-			classGroupId
-				? this.listOptional(credentials, "class-subjects", { classGroupId })
-				: Promise.resolve([]),
-			this.listOptional(credentials, "results", {
-				studentId: query.studentId,
-			}),
-			this.listSchedules(credentials, query.schoolId, classGroupId),
-		]);
-
-		const gradeLevel =
-			gradeLevels.find(
-				(row) => asString(row.id) === asString(classGroup?.gradeLevelId),
-			) ?? gradeLevels[0];
-
-		const marks = buildMarks(
-			assessments,
-			results,
-			query.studentId,
-			classSubjectsRaw,
-			subjects,
-		);
-		const classProgress = await this.loadClassProgress(
-			credentials,
-			classSubjectsRaw,
-			subjects,
-		);
+		const { classGroup, gradeLevel } = placement;
+		const { classSubjects, subjects, classProgress } = curriculum;
+		const marks = buildMarks(assessments, results, query.studentId, classSubjects, subjects);
 		const bulletin = pickBulletin(reportCards, query.studentId);
 		const period = pickPeriod(periods, this.now());
 
@@ -191,8 +127,7 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 				gradeLevel: schoolGradeLevelFromEdaya(gradeLevel, asString(classGroup?.name)),
 				classLabel: asString(classGroup?.name) || asString(gradeLevel?.label) || "classe",
 			},
-			academicYearId:
-				asString(years[0]?.id) || credentials.integration.academicYearId,
+			academicYearId: credentials.integration.academicYearId,
 			periodId: asString(period?.id) || asString(bulletin?.periodId) || "period",
 			marks,
 			rank: bulletin
@@ -217,7 +152,7 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 				assessments,
 				results,
 				query.studentId,
-				classSubjectsRaw,
+				classSubjects,
 				subjects,
 				this.now(),
 			),
@@ -243,115 +178,115 @@ export class HttpEdayaContext implements EdayaContextPort, GuardianChildrenPort 
 		return student;
 	}
 
-	private async loadClassProgress(
-		credentials: SchoolCredentials,
-		classSubjects: JsonRecord[],
-		subjects: JsonRecord[],
-	): Promise<ClassProgressItem[]> {
-		if (classSubjects.length === 0) return [];
+	private async classPlacement(credentials: SchoolCredentials, classGroupId: string) {
+		const [classGroup] = classGroupId ? await this.list(credentials, "class-groups", { id: classGroupId }) : [];
+		const gradeLevelId = asString(classGroup?.gradeLevelId);
+		const [gradeLevel] = gradeLevelId ? await this.list(credentials, "grade-levels", { id: gradeLevelId }) : [];
+		return { classGroup, gradeLevel };
+	}
 
-		const matterLists = await Promise.all(
-			classSubjects.map((classSubject) =>
-				this.listOptional(credentials, "class-subject-matters", {
-					classSubjectId: asString(classSubject.id),
-				}),
-			),
-		);
-		const matters = matterLists.flat();
-		if (matters.length === 0) return [];
-
-		const subjectIds = [
-			...new Set(classSubjects.map((row) => asString(row.subjectId)).filter(Boolean)),
-		];
-		const subjectMatterLists = await Promise.all(
-			subjectIds.map((subjectId) =>
-				this.listOptional(credentials, "subject-matters", { subjectId }),
-			),
-		);
-		const names = new Map<string, string>();
-		for (const row of subjectMatterLists.flat()) {
-			const id = asString(row.id);
-			if (id) names.set(id, asString(row.name) || "Chapitre");
-		}
+	private async curriculum(credentials: SchoolCredentials, classGroupId: string) {
+		const classSubjects = classGroupId ? await this.list(credentials, "class-subjects", { classGroupId }) : [];
+		const [subjects, chapterData] = await Promise.all([
+			this.listByIds(credentials, "subjects", "id", classSubjects.map(row => asString(row.subjectId))),
+			this.chapters(credentials, classSubjects),
+		]);
+		const { matters, labels } = chapterData;
+		const labelById = new Map(labels.map(row => [asString(row.id), row]));
 
 		const subjectNames = new Map<string, string>();
 		for (const row of subjects) {
 			const id = asString(row.id);
 			if (!id) continue;
-			subjectNames.set(id, asString(row.name) || asString(row.code) || "Matière");
+			subjectNames.set(id, asString(row.name) || asString(row.shortName) || "Matière");
 		}
-		const classSubjectById = new Map(
-			classSubjects.map((row) => [asString(row.id), row] as const),
-		);
-
-		return matters.map((matter) => {
-			const classSubject = classSubjectById.get(asString(matter.classSubjectId));
-			const subject = subjectNames.get(asString(classSubject?.subjectId));
-			return {
-				...(subject ? { subject } : {}),
-				subjectMatter:
-					names.get(asString(matter.subjectMatterId))
-					|| asString(matter.notes)
-					|| "Chapitre",
-				completedPercentage: asNumber(matter.completedPercentage) ?? 0,
-			};
-		});
-	}
-
-	private async listSchedules(
-		credentials: SchoolCredentials,
-		schoolId: string,
-		classGroupId: string,
-	): Promise<JsonRecord[]> {
-		if (!classGroupId) return [];
-		const byClass = await this.listOptional(credentials, "schedules", {
-			classGroupId,
-			$limit: 200,
-		});
-		if (byClass.length > 0) return byClass;
-		return this.listOptional(credentials, "schedules", {
-			schoolId,
-			$limit: 200,
-		});
-	}
-
-	private async listOptional(
-		credentials: SchoolCredentials,
-		publicName: string,
-		filter: JsonRecord,
-	): Promise<JsonRecord[]> {
-		try {
-			return await this.list(credentials, publicName, filter);
-		} catch {
-			return [];
+		const mattersByOffering = new Map<string, JsonRecord[]>();
+		for (const matter of matters) {
+			const offering = asString(matter.classSubjectId);
+			const group = mattersByOffering.get(offering);
+			if (group) group.push(matter);
+			else mattersByOffering.set(offering, [matter]);
 		}
+		const classProgress: ClassProgressItem[] = [];
+		for (const offering of classSubjects) {
+			const subject = subjectNames.get(asString(offering.subjectId));
+			for (const matter of mattersByOffering.get(asString(offering.id)) ?? []) {
+				const label = labelById.get(asString(matter.subjectMatterId));
+				classProgress.push({
+					...(subject ? { subject } : {}),
+					subjectMatter: (label?.subjectId === offering.subjectId && asString(label?.name)) || asString(matter.notes) || "Chapitre",
+					completedPercentage: asNumber(matter.completedPercentage) ?? 0,
+				});
+			}
+		}
+		return { subjects, classSubjects, classProgress };
 	}
 
-	private async list(
-		credentials: SchoolCredentials,
-		publicName: string,
-		filter: JsonRecord,
-	): Promise<JsonRecord[]> {
+	private async chapters(credentials: SchoolCredentials, classSubjects: JsonRecord[]) {
+		const matters = await this.listByIds(credentials, "class-subject-matters", "classSubjectId",
+			classSubjects.map(row => asString(row.id)));
+		const labels = await this.listByIds(credentials, "subject-matters", "id",
+			matters.map(row => asString(row.subjectMatterId)));
+		return { matters, labels };
+	}
+
+	private async listByIds(credentials: SchoolCredentials, resource: string, field: string, values: string[]) {
+		const ids = [...new Set(values.filter(Boolean))];
+		const rows: JsonRecord[] = [];
+		for (let i = 0; i < ids.length; i += ID_BATCH_SIZE) {
+			const batch = ids.slice(i, i + ID_BATCH_SIZE);
+			rows.push(...await this.list(credentials, resource, { [field]: { $in: batch } }));
+		}
+		return rows;
+	}
+
+	private async list(credentials: SchoolCredentials, resource: string, filter: JsonRecord): Promise<JsonRecord[]> {
 		const origin = credentials.integration.edayaApiBaseUrl.replace(/\/+$/, "");
-		const response = await this.fetchImpl(
-			`${origin}/core/entities/${publicName}/list`,
-			{
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					authorization: `Bearer ${credentials.apiKey}`,
-					"x-academic-year-id": credentials.integration.academicYearId,
-				},
-				body: JSON.stringify(filter),
-			},
-		);
-		const text = await response.text();
-		if (!response.ok) {
-			throw new EdayaContextFetchError(
-				`EDAYA ${publicName}/list a renvoyé ${response.status}.`,
-			);
+		const url = `${origin}/core/entities/${resource}/list`;
+		const headers = {
+			"content-type": "application/json",
+			authorization: `Bearer ${credentials.apiKey}`,
+			"x-academic-year-id": credentials.integration.academicYearId,
+		};
+		const rows: JsonRecord[] = [];
+		const seenIds = new Set<string>();
+		let after = "";
+		while (true) {
+			const body = {
+				...filter,
+				...(after ? { $and: [{ id: { $gt: after } }] } : {}),
+				$orderBy: [{ field: "id", direction: "asc" }],
+				$limit: ENTITY_PAGE_SIZE,
+			};
+			let page: JsonRecord[];
+			try {
+				const response = await this.fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body) });
+				// Period metadata is optional for read-only school integrations.
+				// A denied catalog uses the report period already available to this principal.
+				if (response.status === 403 && resource === "academic-periods") {
+					await response.body?.cancel();
+					return [];
+				}
+				if (!response.ok) {
+					await response.body?.cancel();
+					throw new EdayaContextFetchError(`EDAYA ${resource}/list a renvoyé ${response.status}.`);
+				}
+				page = unwrapList(await response.text());
+			} catch (error) {
+				if (error instanceof EdayaContextFetchError) throw error;
+				throw new EdayaContextFetchError(`Lecture EDAYA ${resource}/list incomplète.`);
+			}
+			if (after || page.length >= ENTITY_PAGE_SIZE) {
+				for (const row of page) {
+					const id = asString(row.id);
+					if (!id || seenIds.has(id)) throw new EdayaContextFetchError(`Pagination EDAYA ${resource}/list incomplète.`);
+					seenIds.add(id);
+				}
+			}
+			rows.push(...page.filter(row => matchesFilter(row, filter)));
+			if (page.length < ENTITY_PAGE_SIZE) return rows;
+			after = asString(page.at(-1)?.id);
 		}
-		return unwrapList(text).filter((row) => matchesFilter(row, filter));
 	}
 }
 
@@ -384,21 +319,20 @@ function parseResolveGuardian(text: string): GuardianChildrenListing {
 }
 
 function unwrapList(text: string): JsonRecord[] {
-	if (!text.trim()) return [];
 	const parsed: unknown = JSON.parse(text);
-	if (Array.isArray(parsed)) {
-		return parsed.filter(isRecord);
-	}
-	if (isRecord(parsed) && Array.isArray(parsed.data)) {
-		return parsed.data.filter(isRecord);
-	}
-	return [];
+	const rows = isRecord(parsed) ? parsed.data : parsed;
+	if (!Array.isArray(rows) || !rows.every(isRecord)) throw new EdayaContextFetchError("Liste EDAYA invalide.");
+	return rows;
 }
 
 function matchesFilter(row: JsonRecord, filter: JsonRecord): boolean {
 	for (const [key, expected] of Object.entries(filter)) {
 		if (key.startsWith("$")) continue;
 		if (expected === undefined || expected === "") continue;
+		if (isRecord(expected) && Array.isArray(expected.$in)) {
+			if (!expected.$in.includes(asString(row[key]))) return false;
+			continue;
+		}
 		if (!(key in row)) continue;
 		if (asString(row[key]) !== String(expected)) return false;
 	}
@@ -432,7 +366,7 @@ function buildMarks(
 			id: asString(result.id) || asString(assessment.id),
 			subject:
 				asString(subject?.name)
-				|| asString(subject?.code)
+				|| asString(subject?.shortName)
 				|| asString(assessment.subject)
 				|| "Matière",
 			title: asString(assessment.title) || "Évaluation",
@@ -485,7 +419,7 @@ function buildUpcomingAssessments(
 			id,
 			subject:
 				asString(subject?.name)
-				|| asString(subject?.code)
+				|| asString(subject?.shortName)
 				|| asString(assessment.subject)
 				|| "Matière",
 			title: asString(assessment.title) || "Évaluation",

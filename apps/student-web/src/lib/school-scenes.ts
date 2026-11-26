@@ -4,7 +4,7 @@ export type SchoolSceneId = '6e' | '5e' | '4e' | '3e' | '2nde' | '1ere' | 'tle';
 
 export type GradeSceneInput = {
 	gradeLevel?: { label?: string; cycle?: string } | null;
-	classLabel?: string;
+	classLabel?: string | null;
 };
 
 type DoodleInk = {

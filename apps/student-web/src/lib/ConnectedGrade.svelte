@@ -1,19 +1,21 @@
 <script lang="ts">
 	import { setConnectedGrade } from '$lib/grade-scene.svelte';
+	import type { GradeSceneInput } from '$lib/school-scenes';
 	import type { HomePayload } from '$lib/types';
 
-	let { home }: { home: Promise<Pick<HomePayload, 'student'>> } = $props();
+	let { home, grade }: { home?: Promise<Pick<HomePayload, 'student'>>; grade?: GradeSceneInput | null } = $props();
 
 	$effect(() => {
-		const pending = home;
 		let current = true;
-		void pending.then((value) => {
-			if (!current) return;
-			setConnectedGrade({
-				gradeLevel: value.student.gradeLevel,
-				classLabel: value.student.classLabel,
+		if (home) {
+			void home.then(value => {
+				if (current) setConnectedGrade(value.student);
+			}, () => {
+				if (current) setConnectedGrade(null);
 			});
-		});
+		} else {
+			setConnectedGrade(grade ?? null);
+		}
 		return () => {
 			current = false;
 			setConnectedGrade(null);

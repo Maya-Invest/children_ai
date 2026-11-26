@@ -45,6 +45,7 @@ function createAppWithSets(
 	clock: { nowIso(): string } = fixtureMonday,
 	options: {
 		focus?: PracticeFocusPort;
+		syncDebounceMs?: number;
 	} = {},
 ) {
 	const ids = new CryptoIdGenerator();
@@ -64,7 +65,7 @@ function createAppWithSets(
 		studentSessions: sessions,
 		clock,
 		ids,
-		syncDebounceMs: 0,
+		syncDebounceMs: options.syncDebounceMs ?? 0,
 	});
 	return { app, sessions, sets };
 }
@@ -75,6 +76,7 @@ function createApp(
 	clock: { nowIso(): string } = fixtureMonday,
 	options: {
 		focus?: PracticeFocusPort;
+		syncDebounceMs?: number;
 	} = {},
 ) {
 	const { app, sessions } = createAppWithSets(children, edaya, clock, options);
@@ -115,6 +117,60 @@ async function fixtureStudent(app: EdayaSparkApp) {
 }
 
 describe("EdayaSparkApp", () => {
+	test("history cursors belong to the learner and disabled integrations cannot read stored exercises", async () => {
+		let enabled = true;
+		let pulls = 0;
+		const source = new FixtureEdayaContext();
+		const { app, sets } = createAppWithSets(undefined, {
+			async cacheScope() {
+				if (!enabled) throw new Error("integration disabled");
+				return "first";
+			},
+			async pullLearnerContext(query) { pulls++; return source.pullLearnerContext(query); },
+		});
+		const { guardian, student } = await fixtureStudent(app);
+		const learner = learnerRef(student);
+		const generated = await app.generate(student);
+		for (let i = 0; i < 28; i++) await sets.save({ ...generated, id: "set-" + i });
+		const first = await app.getHistoryPage(learner);
+		expect(first.items).toHaveLength(25);
+		expect(first.next).toBeTruthy();
+		const second = await app.getHistoryPage(learner, first.next!);
+		expect(second.items).toHaveLength(4);
+		expect(second.next).toBeNull();
+		expect(new Set([...first.items,...second.items].map(item => item.id)).size).toBe(29);
+		expect((await app.getChildHistoryPage(guardian, student.studentId)).items).toEqual(first.items);
+		await expect(app.getHistoryPage({ ...learner, studentId:"different" }, first.next!)).rejects.toMatchObject({ code:"INVALID_HISTORY_CURSOR" });
+		await expect(app.getHistoryPage(learner, "???")).rejects.toMatchObject({ code:"INVALID_HISTORY_CURSOR" });
+		expect(pulls).toBe(1);
+		enabled = false;
+		await expect(app.getSetDetail(learner, generated.id)).rejects.toThrow("integration disabled");
+		await expect(app.getChildHistoryPage(guardian, student.studentId, first.next!)).rejects.toThrow("integration disabled");
+	});
+
+	test("detail restores the display grade for old exercises once per eligible source", async () => {
+		let version = "previous";
+		let pulls = 0;
+		const source = new FixtureEdayaContext();
+		const { app, sets } = createAppWithSets(undefined, {
+			async cacheScope() { return version; },
+			async pullLearnerContext(query) {
+				pulls++;
+				const context = await source.pullLearnerContext(query);
+				context.student.gradeLevel.label = version;
+				return context;
+			},
+		});
+		const { student } = await fixtureStudent(app);
+		const query = learnerRef(student);
+		await sets.save({ ...query, id:"old-set", snapshotId:"legacy", generatedAt:fixtureMonday.nowIso(),
+			generator:"stub", promptVersion:"v1", lessonId:"lesson", questions:[] });
+		expect((await app.getSetDetail(query, "old-set"))?.grade.gradeLevel?.label).toBe("previous");
+		version = "current";
+		expect((await app.getSetDetail(query, "old-set"))?.grade.gradeLevel?.label).toBe("current");
+		expect((await app.getHistoryPage(query)).grade.gradeLevel?.label).toBe("current");
+		expect(pulls).toBe(2);
+	});
 	test("prepares today's timetable lesson at the end of the day", async () => {
 		const { app } = createApp();
 		const { student } = await fixtureStudent(app);
@@ -306,6 +362,41 @@ describe("EdayaSparkApp", () => {
 		const a = await app.syncSnapshot(learnerRef(student));
 		const b = await app.syncSnapshot(learnerRef(student));
 		expect(b.id).toBe(a.id);
+	});
+
+	test.each([true, false])("revalidates unchanged source once per interval, populated=%s", async populated => {
+		let minute = 0;
+		let pulls = 0;
+		let fail = false;
+		let scope = "one";
+		const fixture = new FixtureEdayaContext();
+		const clock = { nowIso: () => new Date(Date.UTC(2026, 8, 7, 10, minute)).toISOString() };
+		const edaya: EdayaContextPort = {
+			cacheScope: async () => scope,
+			async pullLearnerContext(query) {
+				pulls++;
+				if (fail) throw new Error("upstream unavailable");
+				const context = await fixture.pullLearnerContext(query);
+				return { ...context, timetable: populated ? context.timetable : [] };
+			},
+		};
+		const { app } = createApp(undefined, edaya, clock, { syncDebounceMs: 300_000 });
+		const { student } = await fixtureStudent(app);
+		const query = learnerRef(student);
+		for (const [at, expected] of [[0, 1], [1, 1], [6, 2], [7, 2]] as const) {
+			minute = at;
+			const [first, second] = await Promise.all([app.syncSnapshot(query), app.syncSnapshot(query)]);
+			expect(first.id).toBe(second.id);
+			expect(pulls).toBe(expected);
+		}
+		await app.syncSnapshot(query, { force: true });
+		expect(pulls).toBe(3);
+		scope = "two";
+		fail = true;
+		await expect(app.syncSnapshot(query)).rejects.toThrow("upstream unavailable");
+		fail = false;
+		await app.syncSnapshot(query);
+		expect(pulls).toBe(5);
 	});
 
 	test("forbids parent generation", async () => {

@@ -1,10 +1,14 @@
+import type { PracticeRead, PracticeWindow } from "./practice-overview.ts";
 import type {
 	CurriculumLesson,
 	ExerciseSet,
+	ExerciseHistoryPosition,
+	ExerciseHistoryRow,
 	GuardianActor,
 	GuardianChildrenListing,
 	LearnerAcademicSnapshot,
 	LearnerContext,
+	LearnerDisplayGrade,
 	PracticeFocus,
 	PracticeIntent,
 	PracticeSessionPlan,
@@ -21,6 +25,8 @@ export type LearnerContextQuery = {
 };
 
 export interface EdayaContextPort {
+	/** Verifies the integration and identifies the upstream configuration used for cached checks. */
+	cacheScope?(query: LearnerContextQuery): Promise<string>;
 	pullLearnerContext(query: LearnerContextQuery): Promise<LearnerContext>;
 }
 
@@ -75,16 +81,51 @@ export interface ExerciseGeneratorPort {
 	}): Promise<ExerciseSet>;
 }
 
+export type SnapshotCheck = {
+	revision: string;
+	checkedAt: string;
+	snapshot: LearnerAcademicSnapshot;
+};
+
 export interface SnapshotRepository {
+	getCheck(query: LearnerContextQuery, scope: string): Promise<SnapshotCheck | null>;
+	/** Atomically publishes a successful check if its observed head is still current. */
+	publishCheck(scope: string, previous: SnapshotCheck | null, next: SnapshotCheck): Promise<SnapshotCheck>;
 	getCurrent(query: LearnerContextQuery): Promise<LearnerAcademicSnapshot | null>;
+	getCurrentGrade(query: LearnerContextQuery, scope: string): Promise<LearnerDisplayGrade | null>;
 	save(snapshot: LearnerAcademicSnapshot): Promise<void>;
 }
 
+/** Identifies one provider operation and its current owner. */
+export type ExerciseGenerationClaim = {
+	schoolId: string;
+	studentId: string;
+	snapshotId: string;
+	track: PracticeTrackKind;
+	lessonId: string;
+	owner: string;
+};
+
 export interface ExerciseSetRepository {
+	claimGeneration(claim: ExerciseGenerationClaim): Promise<boolean>;
+	releaseGeneration(claim: ExerciseGenerationClaim): Promise<void>;
+	/** Fence late providers and preserve edits to a legacy series made during generation. */
+	commitGeneration(claim: ExerciseGenerationClaim, generated: ExerciseSet, previous: ExerciseSet | null): Promise<ExerciseSet | null>;
+	practiceWindow(query: LearnerContextQuery, window: PracticeWindow): Promise<PracticeRead>;
+	releaseEligible(query: LearnerContextQuery, at: string): Promise<{ released: number; remaining: number }>;
+	historyPage(query: LearnerContextQuery, after: ExerciseHistoryPosition | null, limit: number): Promise<ExerciseHistoryRow[]>;
+	/** Prefer the requested lesson, then an untouched set outside the current plan. */
+	findForGeneration(
+		query: LearnerContextQuery,
+		snapshotId: string,
+		track: PracticeTrackKind,
+		lessonId: string,
+		plannedLessonIds: readonly string[],
+	): Promise<ExerciseSet | null>;
 	findBySnapshotId(snapshotId: string): Promise<ExerciseSet | null>;
 	findBySnapshotTrack(snapshotId: string, track: PracticeTrackKind): Promise<ExerciseSet | null>;
 	listByStudentId(query: LearnerContextQuery): Promise<ExerciseSet[]>;
-	getById(id: string): Promise<ExerciseSet | null>;
+	getById(id: string, learner?: LearnerContextQuery): Promise<ExerciseSet | null>;
 	save(set: ExerciseSet): Promise<void>;
 }
 

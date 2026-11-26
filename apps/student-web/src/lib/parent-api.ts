@@ -3,8 +3,11 @@ import { env } from '$env/dynamic/public';
 import { getGuardianToken, isDemoExplore } from './session';
 import type {
 	ExerciseSet,
+	ExerciseHistoryPage,
+	ExerciseSetDetail,
 	GuardianChildView,
 	HomePayload,
+	PracticeStatsPage,
 	ParentChildrenPayload,
 	PracticeIntent,
 } from './types';
@@ -40,7 +43,20 @@ export function loadParentChildren() {
 }
 
 export function loadParentChild(studentId: string) {
-	return request<HomePayload & { child: GuardianChildView }>(`/parent/children/${studentId}`);
+	return request<HomePayload & { child: GuardianChildView }>(`/parent/children/${encodeURIComponent(studentId)}/overview`);
+}
+
+export function parentHomeDependency(studentId: string): `spark:parent-home/${string}` {
+	return `spark:parent-home/${encodeURIComponent(studentId)}`;
+}
+
+export function loadChildSet(studentId: string, setId: string) {
+	return request<ExerciseSetDetail>(`/parent/children/${encodeURIComponent(studentId)}/exercise-sets/${encodeURIComponent(setId)}`);
+}
+
+export function loadChildHistory(studentId: string, after: string | null) {
+	const query = after === null ? '' : '?' + new URLSearchParams({ after });
+	return request<ExerciseHistoryPage>(`/parent/children/${encodeURIComponent(studentId)}/exercise-history${query}`);
 }
 
 export function issueChildAccessCode(studentId: string) {
@@ -74,4 +90,13 @@ export function updateChildPracticeSettings(
 			body: JSON.stringify(patch),
 		},
 	);
+}
+
+export function loadChildPracticeStats(studentId: string, after: string | null) {
+	return request<PracticeStatsPage>(`/parent/children/${encodeURIComponent(studentId)}/practice-stats`
+		+ (after === null ? '' : '?' + new URLSearchParams({ after })));
+}
+
+export function releaseChildBatch(studentId: string) {
+	return request<{ released: number; remaining: number }>(`/parent/children/${encodeURIComponent(studentId)}/correction/release-batch`, { method: 'POST' });
 }

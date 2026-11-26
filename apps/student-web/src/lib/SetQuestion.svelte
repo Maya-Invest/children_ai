@@ -1,12 +1,15 @@
 <script lang="ts">
-	import { goto, pushState, refreshAll } from '$app/navigation';
+	import { goto, pushState } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { saveSetProgress, submitSet } from '$lib/api';
+	import { handoffSubmission } from '$lib/submission-handoff';
+	import { getToken } from '$lib/session';
+	import { loadSet, saveSetProgress, submitSet } from '$lib/api';
 	import { getSetDraft } from '$lib/set-draft.svelte';
-	import type { ExerciseSet, Question } from '$lib/types';
+	import { setDependency } from '$lib/exercise-detail';
+	import type { ExerciseSet, ExerciseSetDetail, Question } from '$lib/types';
 
-	let { set, questionNumber }: { set: ExerciseSet; questionNumber: number } = $props();
+	let { set, grade, questionNumber }: { set: ExerciseSet; grade?: ExerciseSetDetail['grade']; questionNumber: number } = $props();
 
 	const draft = getSetDraft();
 	let localSet = $state<ExerciseSet | null>(null);
@@ -86,7 +89,6 @@
 			const payload = await saveSetProgress(current.id, collectedAnswers());
 			localSet = payload.set;
 			markSaved();
-			await refreshAll();
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : 'Impossible d’enregistrer ta progression.';
 		} finally {
@@ -103,9 +105,34 @@
 		}
 		pending = 'finish';
 		error = '';
+		const token = getToken();
+		const id = current.id;
+		const sourcePath = page.url.pathname;
+		const stillOnQuestion = () => token === getToken() && page.url.pathname === sourcePath && current.id === id;
 		try {
-			await submitSet(current.id, answers);
-			await goto(resolve('/app/sets/[id]', { id: current.id }), { invalidateAll: true });
+			let detail: ExerciseSetDetail;
+			try {
+				const { set: committed } = await submitSet(id, answers);
+				detail = { set: committed, grade };
+			} catch (cause) {
+				const failure = cause as { status?: number; code?: string };
+				if (
+					(failure.status && failure.status < 500 && failure.code !== 'ALREADY_SUBMITTED') ||
+					!token ||
+					!stillOnQuestion()
+				)
+					throw cause;
+				const confirmed = await loadSet(id).catch(() => null);
+				if (!confirmed?.set.submittedAt) throw cause;
+				detail = confirmed;
+			}
+			if (!token || !stillOnQuestion()) return;
+			const clear = handoffSubmission(token, detail);
+			try {
+				await goto(resolve('/app/sets/[id]', { id }), { invalidate: [setDependency(id)] });
+			} finally {
+				clear();
+			}
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : 'Impossible d’enregistrer tes réponses.';
 		} finally {

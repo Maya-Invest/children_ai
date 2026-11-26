@@ -47,6 +47,7 @@
 				value === option.id && option.id === 'all' && 'bg-ink',
 			]}
 			href={filterPath(basePath, option.id)}
+			data-sveltekit-preload-data={shallow ? "off" : undefined}
 			aria-current={value === option.id ? 'page' : undefined}
 			onclick={(event) => {
 				if (shallow) openInPlace(event, filterPath(basePath, option.id), true);

@@ -1,5 +1,7 @@
-import { index, jsonb, pgTable, primaryKey, text } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { index, jsonb, pgTable, primaryKey, text, timestamp } from "drizzle-orm/pg-core";
 import type {
+	ExerciseFacts,
 	ExerciseSet,
 	LearnerAcademicSnapshot,
 	PracticeSessionPlan,
@@ -23,6 +25,35 @@ export const snapshots = pgTable(
 	],
 );
 
+export const snapshotChecks = pgTable(
+	"snapshot_checks",
+	{
+		schoolId: text("school_id").notNull(),
+		studentId: text("student_id").notNull(),
+		scope: text("scope").notNull(),
+		revision: text("revision").notNull(),
+		checkedAt: text("checked_at").notNull(),
+		snapshotId: text("snapshot_id").notNull().references(() => snapshots.id),
+	},
+	table => [primaryKey({ columns: [table.schoolId, table.studentId, table.scope] })],
+);
+
+export const generationClaims = pgTable(
+	"exercise_generation_claims",
+	{
+		schoolId: text("school_id").notNull(),
+		studentId: text("student_id").notNull(),
+		snapshotId: text("snapshot_id").notNull(),
+		track: text("track").notNull(),
+		lessonId: text("lesson_id").notNull(),
+		owner: text("owner").notNull(),
+		expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.schoolId, table.studentId, table.snapshotId, table.track, table.lessonId] }),
+	],
+);
+
 export const exerciseSets = pgTable(
 	"exercise_sets",
 	{
@@ -31,9 +62,12 @@ export const exerciseSets = pgTable(
 		schoolId: text("school_id").notNull(),
 		studentId: text("student_id").notNull(),
 		generatedAt: text("generated_at").notNull(),
+		facts: jsonb("practice_facts").$type<ExerciseFacts & { revision: string }>(),
 		payload: jsonb("payload").$type<ExerciseSet>().notNull(),
 	},
 	(table) => [
+		index("exercise_sets_missing_facts_idx").on(table.schoolId, table.studentId, table.id).where(sql`${table.facts} is null`),
+		index("exercise_sets_activity_idx").on(table.schoolId, table.studentId, sql`(${table.facts}->>'activityAt')`, table.id),
 		index("exercise_sets_snapshot_idx").on(table.snapshotId),
 		index("exercise_sets_learner_idx").on(table.schoolId, table.studentId, table.generatedAt),
 	],

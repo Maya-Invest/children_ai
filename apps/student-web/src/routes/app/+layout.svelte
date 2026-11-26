@@ -1,11 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import ConnectedGrade from '$lib/ConnectedGrade.svelte';
 	import DemoSwitcher from '$lib/DemoSwitcher.svelte';
 	import { clearToken, isDemoExplore } from '$lib/session';
-	import type { HomePayload } from '$lib/types';
 
-	let { data, children }: { data: { home: Promise<HomePayload> }; children: import('svelte').Snippet } = $props();
+	let { children }: { children: import('svelte').Snippet } = $props();
 
 	function leave() {
 		clearToken();
@@ -13,7 +11,6 @@
 	}
 </script>
 
-<ConnectedGrade home={data.home} />
 <div class="mx-auto min-h-screen max-w-5xl px-4 py-6 sm:px-8">
 	<header class="mb-6 flex flex-wrap items-center justify-between gap-3">
 		<a href="/app" class="text-xl font-extrabold text-ink">Edaya Spark</a>

@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { corrigeFromPath } from '$lib/corrige-path';
 	import ResultFilterBar from '$lib/ResultFilterBar.svelte';
 	import { filterByResult, resultCounts, type ResultFilter } from '$lib/result-filter';
 	import type { ExerciseSet, Question } from '$lib/types';
@@ -19,6 +21,8 @@
 	} = $props();
 
 	let submitted = $derived(Boolean(set.submittedAt));
+	let correctionLink = $derived(corrigeFromPath(page.url.pathname));
+	let filterPath = $derived(correctionLink ? page.url.pathname.split('/filtre/')[0] : basePath);
 	let correctionReleased = $derived(Boolean(set.correctionReleasedAt));
 	let hasCompleteCorrection = $derived(
 		set.questions.length > 0 && set.questions.every((item) => Boolean(item.expectedAnswer?.trim())),
@@ -47,6 +51,9 @@
 	}
 </script>
 
+<svelte:window onkeydown={(event) => {
+	if (correctionLink && event.key === 'Escape') void goto(backHref);
+}} />
 <section class="rounded-[2rem] bg-paper p-6 shadow-card sm:p-10">
 	<a class="text-sm font-bold text-forest" href={backHref}>← Retour</a>
 	<h1 class="mt-3 text-3xl font-extrabold">
@@ -90,7 +97,7 @@
 				incorrectCount={counts.incorrect}
 				unansweredCount={counts.unanswered}
 				total={counts.total}
-				{basePath}
+				basePath={filterPath}
 				shallow
 			/>
 		{:else if audience === 'student' && !correctionReleased}

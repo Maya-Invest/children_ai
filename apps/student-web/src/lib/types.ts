@@ -57,6 +57,24 @@ export type ExerciseSet = {
 	plannedMinutes?: number;
 };
 
+export type ExerciseSetDetail = {
+	set: ExerciseSet;
+	grade?: import('./school-scenes').GradeSceneInput | null;
+};
+
+export type ExerciseHistoryRow = {
+	id: string;
+	generatedAt: string;
+	status: 'new' | 'started' | 'submitted' | 'released';
+};
+
+export type ExerciseHistoryPage = {
+	items: ExerciseHistoryRow[];
+	next: string | null;
+	grade: ExerciseSetDetail['grade'];
+	firstName?: string;
+};
+
 export type GuardianChildView = {
 	studentId: string;
 	schoolId: string;
@@ -81,6 +99,26 @@ export type ParentChildrenPayload = {
 	emptyMessage?: string;
 };
 
+export type HomeExercise = ExerciseHistoryRow & {
+	lessonId: string;
+	track: PracticeTrackKind;
+	questionCount: number;
+	plannedMinutes: number | null;
+	hasCorrection: boolean;
+	canRelease: boolean;
+};
+
+export type PracticeStatsPage = {
+	firstName: string;
+	grade: ExerciseSetDetail['grade'];
+	practice: import('./revision-stats').PracticeSummary;
+	scoredSeries: number;
+	breakdown: Omit<import('./revision-stats').ScoreBreakdown, 'series'> & {
+		series: Array<import('./revision-stats').SeriesScoreRow & Pick<ExerciseHistoryRow, 'status'>>;
+	};
+	next: string | null;
+};
+
 export type HomeTrackItem = {
 	lessonId: string;
 	lessonTitle: string;
@@ -89,7 +127,7 @@ export type HomeTrackItem = {
 	assessmentLabel: string | null;
 	questionTarget: number;
 	canGenerate: boolean;
-	currentSet: ExerciseSet | null;
+	currentSet: HomeExercise | null;
 };
 
 export type HomeTrack = {
@@ -99,7 +137,7 @@ export type HomeTrack = {
 	lessonTitle: string | null;
 	subjectLabel: string | null;
 	assessmentLabel: string | null;
-	currentSet: ExerciseSet | null;
+	currentSet: HomeExercise | null;
 	questionTarget: number;
 	canGenerate: boolean;
 	items?: HomeTrackItem[];
@@ -150,7 +188,9 @@ export type HomePayload = {
 		tracks: HomeTrack[];
 	};
 	canGenerate: boolean;
-	currentSet: ExerciseSet | null;
-	history: ExerciseSet[];
+	currentSet: HomeExercise | null;
+	history: HomeExercise[];
+	practice: import('./revision-stats').PracticeSummary;
+	releasableCount?: number;
 	autoReleaseCorrection: boolean;
 };

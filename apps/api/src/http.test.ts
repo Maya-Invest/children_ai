@@ -91,12 +91,14 @@ describe("Hono API", () => {
 	});
 
 	test("parent JWT lists live children and never injects Léa", async () => {
+		let lookups = 0;
 		const live: GuardianChildrenPort = {
 			async listChildren() {
+				lookups++;
 				return {
 					schoolId: "school-uuid",
 					displayName: "Awa Diallo",
-					children: [{
+					children: lookups > 1 ? [] : [{
 						studentId: "stu-live-1",
 						schoolId: "school-uuid",
 						firstName: "Kofi",
@@ -114,6 +116,10 @@ describe("Hono API", () => {
 		};
 		expect(listing.children.map((child) => child.studentId)).toEqual(["stu-live-1"]);
 		expect(listing.children.some((child) => child.studentId === "ci-s1")).toBe(false);
+		expect(lookups).toBe(1);
+		const revoked = await http.request("http://localhost/parent/children/stu-live-1/overview", { headers });
+		expect(revoked.status).toBe(403);
+		expect(lookups).toBe(2);
 	});
 
 	test("parent JWT with a fixture children port can still issue a student code", async () => {
@@ -226,7 +232,24 @@ describe("Hono API", () => {
 			headers: studentHeaders,
 		});
 		expect(second.status).toBe(409);
-		expect(await second.json()).toMatchObject({ error: "ALREADY_GENERATED" });
+		const { set } = await first.json() as { set: { id: string; lessonId: string } };
+		expect(await second.json()).toMatchObject({error: "ALREADY_GENERATED", existingSetId: set.id});
+
+		const batch = (items: unknown, headers: HeadersInit = studentHeaders) =>
+			http.request("http://localhost/exercise-sets/generate-batch", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ items }),
+			});
+		const lesson = {track: "revision", lessonId: set.lessonId};
+		const replay = await batch([lesson, lesson]);
+		expect(replay.status).toBe(200);
+		expect(replay.headers.get("cache-control")).toBe("private, no-store");
+		expect(await replay.json()).toEqual({items: [{...lesson, status: "existing", setId: set.id}]});
+		expect(await (await batch([])).json()).toEqual({items: []});
+		expect((await batch(Array(25).fill(lesson))).status).toBe(400);
+		expect((await batch([{...lesson, track: "other"}])).status).toBe(400);
+		expect((await batch([lesson], headers)).status).toBe(403);
 	});
 
 	test("parent JWT is rejected on student routes and student tokens on parent routes", async () => {
@@ -411,7 +434,14 @@ describe("Hono API", () => {
 	});
 
 	test("student sees the score without the corrigé until the parent releases it", async () => {
-		const { http, keys } = await createRuntime(new FixtureGuardianChildrenPort());
+		const family = new FixtureGuardianChildrenPort();
+		let linked = true;
+		const { http, keys } = await createRuntime({
+			async listChildren(query) {
+				const listing = await family.listChildren(query);
+				return linked ? listing : { ...listing, children: listing.children.filter(child => child.studentId !== "ci-s1") };
+			},
+		});
 		const headers = await parentHeaders(keys);
 		const issued = await http.request("http://localhost/parent/children/ci-s1/access-codes", {
 			method: "POST",
@@ -447,6 +477,21 @@ describe("Hono API", () => {
 		};
 		expect(parentBody.autoReleaseCorrection).toBe(false);
 		expect(parentBody.currentSet.questions.every((question) => Boolean(question.expectedAnswer))).toBe(true);
+		const parentDetail = (childId: string) => http.request(`http://localhost/parent/children/${childId}/exercise-sets/${set.id}`, { headers });
+		const parentResult = await parentDetail("ci-s1");
+		expect(parentResult.status).toBe(200);
+		expect(parentResult.headers.get("cache-control")).toContain("no-store");
+		expect(await parentResult.json()).toMatchObject({
+			set: { id: set.id, questions: parentBody.currentSet.questions },
+			grade: { gradeLevel: { label: "6ème" } },
+		});
+		expect((await parentDetail("ci-s31")).status).toBe(404);
+		expect((await parentDetail("unlinked")).status).toBe(403);
+		const parentHistory = () => http.request("http://localhost/parent/children/ci-s1/exercise-history", { headers });
+		const history = await parentHistory();
+		expect(history.status).toBe(200);
+		expect(history.headers.get("cache-control")).toContain("no-store");
+		expect(await history.json()).toMatchObject({ items: [{ id:set.id, status:"new" }], next:null });
 
 		const submitted = await http.request(`http://localhost/exercise-sets/${set.id}/submit`, {
 			method: "POST",
@@ -470,6 +515,23 @@ describe("Hono API", () => {
 		expect(submittedBody.set.questions.every((question) => question.expectedAnswer === undefined)).toBe(true);
 		expect(submittedBody.set.questions.every((question) => question.correct === undefined)).toBe(true);
 		expect(submittedBody.set.correctionReleasedAt).toBeNull();
+		const studentDetail = await http.request(`http://localhost/exercise-sets/${set.id}`, { headers: studentHeaders });
+		expect(studentDetail.headers.get("cache-control")).toContain("no-store");
+		expect((await studentDetail.json() as {set:unknown}).set).toEqual(submittedBody.set);
+
+		const overview = await http.request("http://localhost/home/overview", { headers: studentHeaders });
+		expect(overview.status).toBe(200);
+		expect(overview.headers.get("cache-control")).toContain("no-store");
+		const compact = await overview.json() as { history: {id: string; status: string}[]; practice: {scoredTotal: number} };
+		expect(compact.history[0]).toMatchObject({id:set.id,status:"submitted",hasCorrection:false,canRelease:false});
+		expect(compact.history[0]).not.toHaveProperty("questions");
+		expect(compact.practice.scoredTotal).toBe(0);
+		const stats = await http.request("http://localhost/practice-stats", { headers: studentHeaders });
+		expect(stats.status).toBe(200);
+		expect(await stats.json()).toMatchObject({scoredSeries:0,breakdown:{series:[{id:set.id,scored:false,total:0}]}});
+		const childRead = (path: string, method = "GET") => http.request("http://localhost/parent/children/ci-s1/" + path, {headers, method});
+		expect(await (await childRead("overview")).json()).toMatchObject({releasableCount:1});
+		expect((await http.request("http://localhost/practice-stats?after=bad",{headers:studentHeaders})).status).toBe(400);
 
 		const release = await http.request("http://localhost/parent/children/ci-s1/correction/release", {
 			method: "POST",
@@ -481,6 +543,15 @@ describe("Hono API", () => {
 		const after = await http.request(`http://localhost/exercise-sets/${set.id}`, {
 			headers: studentHeaders,
 		});
+		expect(await (await childRead("practice-stats")).json()).toMatchObject({scoredSeries:1});
+		expect(await (await childRead("correction/release-batch","POST")).json()).toEqual({released:0,remaining:0});
+
+		linked = false;
+		expect((await childRead("overview")).status).toBe(403);
+		expect((await childRead("practice-stats")).status).toBe(403);
+		expect((await childRead("correction/release-batch", "POST")).status).toBe(403);
+		expect((await parentDetail("ci-s1")).status).toBe(403);
+		expect((await parentHistory()).status).toBe(403);
 		const afterBody = (await after.json()) as {
 			set: {
 				score?: { correct: number; total: number };

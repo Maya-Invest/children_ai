@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
 	DomainError,
+	AlreadyGeneratedError,
 	PALIER_EDAYA_ORIGINS,
 	displaySubjectLabel,
 	formatProgrammeLine,
@@ -82,20 +83,19 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 				}
 				return c.json({ error: "UNAUTHENTICATED", message: "JWT parent requis." }, 401);
 			}
+			let claims;
 			try {
-				const claims = await options.identity.verifyAccessToken(token);
-				const guardian = await app.resolveGuardian({
-					subjectId: claims.sub,
-					email: claims.email,
-				});
-				c.set("guardian", guardian);
+				claims = await options.identity.verifyAccessToken(token);
 			} catch (error) {
 				if (error instanceof IdentityTokenError) {
 					return c.json({ error: "UNAUTHENTICATED", message: error.message }, 401);
 				}
 				throw error;
 			}
-			await next();
+			await app.withGuardianRequest({ subjectId: claims.sub, email: claims.email }, async guardian => {
+				c.set("guardian", guardian);
+				await next();
+			});
 			return;
 		}
 
@@ -162,6 +162,18 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 		return c.json(serializeHome(actor, home, true));
 	});
 
+	http.get("/home/overview", async c => {
+		const actor = requireStudent(c.get("actor"));
+		c.header("Cache-Control", "private, no-store");
+		return c.json(serializeHome(actor, await app.getHomeOverview(learnerRef(actor)), true));
+	});
+
+	http.get("/practice-stats", async c => {
+		const actor = requireStudent(c.get("actor"));
+		c.header("Cache-Control", "private, no-store");
+		return c.json(await app.getPracticeStats(learnerRef(actor), "student", c.req.query("after")));
+	});
+
 	http.post("/snapshots/sync", async (c) => {
 		const actor = requireStudent(c.get("actor"));
 		const snapshot = await app.syncSnapshot(learnerRef(actor));
@@ -182,17 +194,46 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 		return c.json({ set }, 201);
 	});
 
+	http.post("/exercise-sets/generate-batch", async (c) => {
+		const actor = requireStudent(c.get("actor"));
+		const body = await c.req.json().catch(() => null);
+		if (!Array.isArray(body?.items) || body.items.length > 24)
+			throw new DomainError("INVALID_BATCH", "Sélection de leçons invalide.");
+		const items = body.items.map((row: unknown) => {
+			if (
+				!row ||
+				typeof row !== "object" ||
+				!("track" in row) ||
+				(row.track !== "homework" && row.track !== "revision") ||
+				!("lessonId" in row) ||
+				typeof row.lessonId !== "string" ||
+				!row.lessonId.trim()
+			)
+				throw new DomainError("INVALID_BATCH", "Sélection de leçons invalide.");
+			return { track: row.track, lessonId: row.lessonId.trim() };
+		});
+		c.header("Cache-Control", "private, no-store");
+		return c.json(await app.generateBatch(actor, items));
+	});
+
 	http.get("/exercise-sets", async (c) => {
 		const actor = requireStudent(c.get("actor"));
 		const sets = await app.listSets(learnerRef(actor));
 		return c.json({ sets });
 	});
 
+	http.get("/exercise-history", async (c) => {
+		const actor = requireStudent(c.get("actor"));
+		c.header("Cache-Control", "private, no-store");
+		return c.json(await app.getHistoryPage(learnerRef(actor), c.req.query("after")));
+	});
+
 	http.get("/exercise-sets/:id", async (c) => {
 		const actor = requireStudent(c.get("actor"));
-		const set = await app.getSet(learnerRef(actor), c.req.param("id"), "student");
-		if (!set) return c.json({ error: "NOT_FOUND" }, 404);
-		return c.json({ set });
+		c.header("Cache-Control", "private, no-store");
+		const detail = await app.getSetDetail(learnerRef(actor), c.req.param("id"));
+		if (!detail) return c.json({ error: "NOT_FOUND" }, 404);
+		return c.json(detail);
 	});
 
 	http.post("/exercise-sets/:id/submit", async (c) => {
@@ -255,6 +296,33 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 		});
 	});
 
+	http.get("/parent/children/:studentId/overview", async c => {
+		const guardian = requireGuardian(c.get("guardian"));
+		const { child, home } = await app.getChildHomeOverview(guardian, c.req.param("studentId"));
+		c.header("Cache-Control", "private, no-store");
+		return c.json({ ...serializeHome({ role: "guardian", subjectId: guardian.subjectId, schoolId: child.schoolId, displayName: guardian.displayName }, home, false), child });
+	});
+
+	http.get("/parent/children/:studentId/practice-stats", async c => {
+		c.header("Cache-Control", "private, no-store");
+		return c.json(await app.getChildPracticeStats(requireGuardian(c.get("guardian")), c.req.param("studentId"), c.req.query("after")));
+	});
+
+	http.post("/parent/children/:studentId/correction/release-batch", async c =>
+		c.json(await app.releaseChildBatch(requireGuardian(c.get("guardian")), c.req.param("studentId"))));
+
+	http.get("/parent/children/:studentId/exercise-sets/:id", async (c) => {
+		c.header("Cache-Control", "private, no-store");
+		const detail = await app.getChildSetDetail(requireGuardian(c.get("guardian")), c.req.param("studentId"), c.req.param("id"));
+		if (!detail) return c.json({ error: "NOT_FOUND" }, 404);
+		return c.json(detail);
+	});
+
+	http.get("/parent/children/:studentId/exercise-history", async (c) => {
+		c.header("Cache-Control", "private, no-store");
+		return c.json(await app.getChildHistoryPage(requireGuardian(c.get("guardian")), c.req.param("studentId"), c.req.query("after")));
+	});
+
 	http.post("/parent/children/:studentId/access-codes", async (c) => {
 		const guardian = requireGuardian(c.get("guardian"));
 		const issued = await app.issueAccessCode(guardian, c.req.param("studentId"));
@@ -310,7 +378,7 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 			const status =
 				error.code === "UNKNOWN_ACCESS_CODE" || error.code === "UNAUTHENTICATED"
 					? 401
-					: error.code === "ALREADY_GENERATED" || error.code === "ALREADY_SUBMITTED"
+					: error.code === "ALREADY_GENERATED" || error.code === "GENERATION_IN_PROGRESS" || error.code === "ALREADY_SUBMITTED"
 						? 409
 					: error.code === "SET_NOT_SUBMITTED"
 						? 409
@@ -327,7 +395,7 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 								  error.code === "EDAYA_CONTEXT_FETCH_FAILED"
 								? 502
 							: 400;
-			return c.json({ error: error.code, message: error.message }, status);
+			return c.json({ error: error.code, message: error.message, ...(error instanceof AlreadyGeneratedError && { existingSetId:error.existingSetId }) }, status);
 		}
 		console.error(error);
 		return c.json({ error: "INTERNAL", message: "Erreur inattendue" }, 500);
@@ -338,7 +406,7 @@ export function createHttpApp(app: EdayaSparkApp, options: HttpOptions) {
 
 function serializeHome(
 	actor: StudentActor | GuardianActor,
-	home: Awaited<ReturnType<EdayaSparkApp["getHome"]>>,
+	home: Awaited<ReturnType<EdayaSparkApp["getHome"] | EdayaSparkApp["getHomeOverview"]>>,
 	studentCanGenerate: boolean,
 ) {
 	const subjects = listLearnerSubjects(home.snapshot.context);
@@ -382,6 +450,7 @@ function serializeHome(
 			&& home.session.tracks.some((track) => track.canGenerate),
 		currentSet: home.currentSet,
 		history: home.history,
+		...("practice" in home ? { practice: home.practice, releasableCount: home.releasableCount } : {}),
 		autoReleaseCorrection: home.autoReleaseCorrection,
 	};
 }

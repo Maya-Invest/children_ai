@@ -71,6 +71,16 @@ export type TimetableSlot = {
 	kind: "lesson" | "activity";
 };
 
+export type LearnerDisplayGrade = {
+	gradeLevel: Pick<SchoolGradeLevel, "label" | "cycle"> | null;
+	classLabel: string | null;
+};
+
+export function displayGrade(student: { gradeLevel?: SchoolGradeLevel; classLabel?: string }): LearnerDisplayGrade {
+	const { gradeLevel, classLabel } = student;
+	return { gradeLevel: gradeLevel ? { label: gradeLevel.label, cycle: gradeLevel.cycle } : null, classLabel: classLabel ?? null };
+}
+
 export type LearnerContext = {
 	student: {
 		edayaStudentId: string;
@@ -237,6 +247,19 @@ export type ExerciseSet = {
 	plannedMinutes?: number;
 };
 
+export function hasStarted(set: ExerciseSet): boolean {
+	return (set.answers ?? []).some((answer) => answer.value.trim() !== "");
+}
+
+export type ExerciseHistoryStatus = "new" | "started" | "submitted" | "released";
+export type ExerciseHistoryPosition = Pick<ExerciseSet, "id" | "generatedAt">;
+export type ExerciseHistoryRow = ExerciseHistoryPosition & { status: ExerciseHistoryStatus };
+
+export function historyStatus(set: ExerciseSet): ExerciseHistoryStatus {
+	if (set.submittedAt) return set.correctionReleasedAt ? "released" : "submitted";
+	return hasStarted(set) ? "started" : "new";
+}
+
 export type PracticeSettings = {
 	schoolId: string;
 	studentId: string;
@@ -304,6 +327,12 @@ export class DomainError extends Error {
 		this.name = "DomainError";
 		this.code = code;
 	}
+}
+
+export const GENERATION_LEASE_MS = 5 * 60 * 1000;
+
+export class GenerationInProgressError extends DomainError {
+	constructor() { super("GENERATION_IN_PROGRESS", "La préparation de cette série est en cours."); }
 }
 
 export class AlreadyGeneratedError extends DomainError {

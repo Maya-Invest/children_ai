@@ -1,39 +1,20 @@
 <script lang="ts">
 	import { exerciseStatusLabel } from '$lib/exercise-status';
-	import {
-		breakdownScore,
-		summarizePractice,
-		type ScoreSlice,
-		type SeriesScoreRow,
-	} from '$lib/revision-stats';
+	import type { ScoreSlice } from '$lib/revision-stats';
+	import ConnectedGrade from '$lib/ConnectedGrade.svelte';
 	import { formatMarkDate } from '$lib/timetable';
-	import type { ExerciseSet, GuardianChildView, HomePayload, PracticeTrackKind } from '$lib/types';
+	import type { PracticeStatsPage, PracticeTrackKind } from '$lib/types';
+	type SeriesRow = PracticeStatsPage['breakdown']['series'][number];
 
-	let { home, backHref }: { home: HomePayload & { child?: GuardianChildView }; backHref: string } = $props();
-
-	let student = $derived(home.student);
-	let isGuardian = $derived(home.actor?.role === 'guardian');
-	let practice = $derived(summarizePractice(home.history, home.currentSet));
-	let series = $derived.by(() => {
-		const seen: Record<string, ExerciseSet> = {};
-		for (const set of home.history ?? []) seen[set.id] = set;
-		if (home.currentSet) seen[home.currentSet.id] = home.currentSet;
-		return Object.values(seen);
-	});
-	let lessons = $derived(
-		(home.session?.tracks ?? []).flatMap((track) =>
-			(track.items ?? []).map((item) => ({
-				lessonId: item.lessonId,
-				lessonTitle: item.lessonTitle,
-				subjectLabel: item.subjectLabel,
-			})),
-		),
-	);
-	let breakdown = $derived(breakdownScore(series, lessons));
+	let { stats, backHref, after, audience }: {
+		stats: PracticeStatsPage; backHref: string; after: string | null; audience: 'guardian' | 'student';
+	} = $props();
+	let isGuardian = $derived(audience === 'guardian');
+	let breakdown = $derived(stats.breakdown);
+	let practice = $derived(stats.practice);
 	let incorrect = $derived(Math.max(0, breakdown.overall.total - breakdown.overall.correct));
 	let correctShare = $derived(breakdown.overall.percent ?? 0);
 	let scoreLabel = $derived(percentLabel(breakdown.overall));
-	let scoredSeries = $derived(breakdown.series.filter((row) => row.scored).length);
 	let waitingSentence = 'Le détail apparaît à l’ouverture du corrigé.';
 	let reading = $derived.by(() => {
 		if (!breakdown.hasScored) return waitingSentence;
@@ -70,17 +51,9 @@
 		return track === 'homework' ? 'Devoir' : 'Révision';
 	}
 
-	function statusOf(set: ExerciseSet) {
-		return exerciseStatusLabel(set, {
-			audience: isGuardian ? 'guardian' : 'student',
-			firstName: student.firstName,
-		});
-	}
-
-	function setOf(id: string) {
-		return series.find((set) => set.id === id);
-	}
 </script>
+
+<ConnectedGrade grade={stats.grade} />
 
 {#snippet meter(percent: number)}
 	<div class="h-3 overflow-hidden rounded-full bg-ink/10">
@@ -106,11 +79,11 @@
 <section class="rounded-[2rem] bg-paper p-6 shadow-card sm:p-10">
 	<p class="text-sm font-extrabold uppercase tracking-[0.18em] text-forest">Statistiques</p>
 	<h1 class="mt-2 text-4xl font-extrabold text-ink">
-		{isGuardian ? `Les résultats de ${student.firstName}` : 'Tes résultats'}
+		{isGuardian ? `Les résultats de ${stats.firstName}` : 'Tes résultats'}
 	</h1>
 	<p class="mt-3 max-w-2xl text-lg text-ink/70">
 		{isGuardian
-			? `Le découpage du score des séries de ${student.firstName}.`
+			? `Le découpage du score des séries de ${stats.firstName}.`
 			: 'Le découpage du score de tes séries.'}
 	</p>
 
@@ -131,7 +104,7 @@
 		</div>
 		<div class="rounded-2xl bg-cream p-4">
 			<p class="text-sm font-bold text-ink/50">Séries</p>
-			<p class="mt-1 text-xl font-extrabold">{scoredSeries}</p>
+			<p class="mt-1 text-xl font-extrabold">{stats.scoredSeries}</p>
 			<p class="mt-1 text-sm font-bold text-ink/60">
 				{practice.pendingCorrectionCount > 0
 					? `${practice.pendingCorrectionCount} en attente`
@@ -219,25 +192,30 @@
 		{:else}
 			<ul class="mt-4 space-y-2">
 				{#each breakdown.series as row (row.id)}
-					{@const set = setOf(row.id)}
 					<li>
-						{#if set && !isGuardian}
+						{#if !isGuardian}
 							<a class="block rounded-2xl bg-paper px-4 py-4 hover:bg-white" href={`/app/sets/${row.id}`}>
-								{@render seriesBody(row, set)}
+								{@render seriesBody(row)}
 							</a>
-						{:else if set}
+						{:else}
 							<div class="rounded-2xl bg-paper px-4 py-4">
-								{@render seriesBody(row, set)}
+								{@render seriesBody(row)}
 							</div>
 						{/if}
 					</li>
 				{/each}
 			</ul>
 		{/if}
+		{#if after || stats.next}
+			<nav class="mt-6 flex items-center gap-5 text-sm font-bold text-forest" aria-label="Pages des statistiques">
+				{#if after}<a href={backHref + '/stats'}>Séries les plus récentes</a>{/if}
+				{#if stats.next}<a href={backHref + '/stats?' + new URLSearchParams({after: stats.next})}>Séries suivantes →</a>{/if}
+			</nav>
+		{/if}
 	</div>
 </section>
 
-{#snippet seriesBody(row: SeriesScoreRow, set: ExerciseSet)}
+{#snippet seriesBody(row: SeriesRow)}
 	<div class="flex flex-wrap items-baseline justify-between gap-2">
 		<p class="font-extrabold text-ink">
 			{trackLabel(row.track)}
@@ -246,7 +224,7 @@
 			{/if}
 			<span class="font-bold text-ink/45">· {formatMarkDate(row.at)}</span>
 		</p>
-		<p class="text-sm font-extrabold text-forest">{statusOf(set)}</p>
+		<p class="text-sm font-extrabold text-forest">{exerciseStatusLabel(row, {audience, firstName: stats.firstName})}</p>
 	</div>
 	{#if row.lessonTitle}
 		<p class="mt-1 text-sm font-bold text-ink/60">{row.lessonTitle}</p>

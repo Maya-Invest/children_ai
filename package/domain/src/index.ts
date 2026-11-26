@@ -8,8 +8,10 @@ export type {
 	PracticeFocusRequest,
 	PracticeRecommendation,
 	ExerciseGeneratorPort,
+	SnapshotCheck,
 	SnapshotRepository,
 	ExerciseSetRepository,
+	ExerciseGenerationClaim,
 	PracticeSettingsRepository,
 	PracticePlanRepository,
 	GuardianChildrenPort,
@@ -105,3 +107,5 @@ export {
 	presentExerciseSet,
 	type ExerciseAudience,
 } from "./present-set.ts";
+
+export * from "./practice-overview.ts";
